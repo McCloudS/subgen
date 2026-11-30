@@ -62,6 +62,7 @@ import threading
 import time
 import wave
 import xml.etree.ElementTree as ET
+import zlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -148,6 +149,10 @@ path_mapping_to = os.getenv('PATH_MAPPING_TO', r'/Volumes/TV')
 model_location = os.getenv('MODEL_PATH', './models')
 monitor = convert_to_bool(os.getenv('MONITOR', False))
 skip_startup_scan = convert_to_bool(os.getenv('SKIP_STARTUP_SCAN', False))
+# File-based jobs (folder scans, Plex/Jellyfin/Emby/Tautulli webhooks) are saved here so a restart
+# picks them up again. Uploads (Bazarr /asr, /detect-language) aren't: their client is gone after a
+# restart. Set QUEUE_FILE to an empty value to keep the queue in memory only.
+queue_file = os.getenv('QUEUE_FILE', os.path.join(model_location, 'subgen_queue.json'))
 transcribe_folders = os.getenv('TRANSCRIBE_FOLDERS', '')
 transcribe_or_translate = os.getenv('TRANSCRIBE_OR_TRANSLATE', 'transcribe').lower()
 clear_vram_on_complete = convert_to_bool(os.getenv('CLEAR_VRAM_ON_COMPLETE', True))
@@ -272,11 +277,14 @@ AUDIO_EXTENSIONS = (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if transcribe_folders:
-        if skip_startup_scan:
-            logging.info("SKIP_STARTUP_SCAN is enabled — skipping the startup scan of existing files.")
-        else:
-            threading.Thread(target=transcribe_existing, args=(transcribe_folders,), daemon=True).start()
+    def startup_jobs():
+        restore_queue()  # jobs left over from the last run go first
+        if transcribe_folders:
+            if skip_startup_scan:
+                logging.info("SKIP_STARTUP_SCAN is enabled — skipping the startup scan of existing files.")
+            else:
+                transcribe_existing(transcribe_folders)
+    threading.Thread(target=startup_jobs, daemon=True).start()
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -355,13 +363,52 @@ def generate_audio_hash(audio_content: bytes, task: str = None, language: str = 
 # REFACTORED DEDUPLICATED QUEUE WITH BETTER TRACKING
 # ============================================================================
 
+_PERSIST_TYPES = ("transcribe", "detect_language")
+
+
+def _persist_record(item: dict):
+    """The JSON-safe part of a file-based job, or None for jobs that can't be resumed (uploads)."""
+    if "audio_content" in item or item.get("type", "transcribe") not in _PERSIST_TYPES:
+        return None
+    rec = {}
+    for k, v in item.items():
+        if k == "audio_tracks":
+            continue  # re-probed when the job is queued again
+        if k == "force_language":
+            v = v.to_iso_639_1() if isinstance(v, LanguageCode) and v else None
+        if v is None or isinstance(v, (str, int, float, bool)):
+            rec[k] = v
+    return rec
+
+
 class DeduplicatedQueue(queue.PriorityQueue):
-    """Queue that prevents duplicates, handles priority, and tracks status."""
-    def __init__(self):
+    """Queue that prevents duplicates, handles priority, and tracks status.
+
+    With persist_path, file-based jobs (queued or in progress) are written to that JSON file so
+    restore_queue() can queue them again after a restart."""
+    def __init__(self, persist_path: str = None):
         super().__init__()
         self._queued = set()     # Tracks task IDs waiting in queue
         self._processing = set() # Tracks task IDs currently being handled
         self._lock = Lock()
+        self._persist_path = persist_path or None
+        self._persisted = {}     # path -> record, in queue order
+        self._persist_warned = False
+
+    def _save(self):
+        """Write the persisted jobs. Caller holds self._lock."""
+        if not self._persist_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
+            tmp = self._persist_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(list(self._persisted.values()), f)
+            os.replace(tmp, self._persist_path)
+        except Exception as e:
+            if not self._persist_warned:
+                logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
+                self._persist_warned = True
 
     def put(self, item, block=True, timeout=None):
         with self._lock:
@@ -374,6 +421,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 # PriorityQueue requires a tuple: (priority, tie_breaker, item)
                 super().put((priority, time.time(), item), block, timeout)
                 self._queued.add(task_id)
+                rec = _persist_record(item) if self._persist_path else None
+                if rec is not None:
+                    self._persisted[task_id] = rec
+                    self._save()
                 return True
             return False
 
@@ -390,6 +441,22 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self._lock:
             task_id = item["path"]
             self._processing.discard(task_id)
+            if self._persisted.pop(task_id, None) is not None:
+                self._save()
+
+    def take_saved(self) -> list:
+        """Read and clear the jobs saved by a previous run."""
+        if not self._persist_path or not os.path.isfile(self._persist_path):
+            return []
+        try:
+            with open(self._persist_path, encoding="utf-8") as f:
+                saved = json.load(f)
+        except Exception as e:
+            logging.warning(f"Ignoring unreadable queue file {self._persist_path}: {e}")
+            saved = []
+        with self._lock:
+            self._save()  # rewrite with only what this run has queued so far
+        return [r for r in saved if isinstance(r, dict) and r.get("path")]
 
     def is_idle(self):
         with self._lock:
@@ -409,7 +476,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
             return list(self._processing)
 
 # Start queue
-task_queue = DeduplicatedQueue()
+task_queue = DeduplicatedQueue(persist_path=queue_file)
 
 # ============================================================================
 # TRANSCRIPTION WORKER
@@ -609,6 +676,7 @@ class TranscriptionResult:
     """Lightweight result container replacing stable-ts WhisperResult."""
     segments: list = field(default_factory=list)  # list of {"start", "end", "text"}
     language: str = ""
+    quality: dict = None  # whisper.cpp only: per-job summary from _quality_report()
 
 _SENTENCE_END     = re.compile(r'[.!?][\'")\]]*$')
 _ABBREV           = re.compile(r'^(?:Mr|Mrs|Ms|Dr|Prof|St|Ave|vs|etc|Jr|Sr|Lt|Sgt|Cpl|Pfc|Pvt|Cpt|Col|Gen|Adm|Rev|Hon|Gov|Sen|Rep|Pres|Mt|Ft|Dept|Assoc|Corp|Inc|Ltd|Co|Bros|Blvd|Rd|Ln|Pkwy|Sq|Bldg|Apt|Ste|No|Vol|Fig|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.$', re.IGNORECASE)
@@ -730,12 +798,14 @@ def _format_subtitle(words: list) -> dict:
     text  = _join(words)
     start = words[0]["start"]
     end   = min(words[-1]["end"], start + max_segment_secs)
-    if len(text) <= max_line_length or len(words) < 2:
-        return {"start": start, "end": end, "text": text}
-    idx   = _find_line_split(words)
-    line1 = _join(words[:idx])
-    line2 = _join(words[idx:])
-    return {"start": start, "end": end, "text": f"{line1}\n{line2}"}
+    if len(text) > max_line_length and len(words) >= 2:
+        idx  = _find_line_split(words)
+        text = f"{_join(words[:idx])}\n{_join(words[idx:])}"
+    seg = {"start": start, "end": end, "text": text}
+    ps = [w["p"] for w in words if "p" in w]
+    if ps:
+        seg["p"] = sum(ps) / len(ps)  # mean word confidence (whisper.cpp), used by the hallucination checks
+    return seg
 
 _DANGLING = frozenset({'i', 'a', 'an', 'the', 'to', 'of', 'in', 'on', 'at', 'by',
                        'and', 'but', 'or', 'so', 'yet', 'for', 'nor'})
@@ -859,6 +929,19 @@ _CREDIT_PATTERNS = [re.compile(p) for p in (
     r'thanks? (?:you )?for watching',
     r'please (?:like and )?subscribe.{0,40}',
     r'untertitel (?:im auftrag des zdf|der amara|von)\b.{0,40}',
+    # seen on the P4 over music and noise: "Transcription by ESO", "For more information visit www.fema.org"
+    r'(?:transcription|transcribed|translation|translated|captioning|captioned) by .{1,40}',
+    r'.{0,40}\bwww [a-z0-9-]+(?: [a-z0-9-]+)? (?:com|org|net|gov|edu|co uk)\b.{0,40}',
+    r'(?:for more information,? )?(?:please )?visit (?:us at |our website at )?[a-z0-9-]+ (?:com|org|net|gov)\b.{0,30}',
+)]
+# Phrases Whisper invents over music or noise but people also say. Only dropped with another signal:
+# the cue has no detected speech under it, or Whisper itself was unsure (low word confidence).
+_SUSPECT_PATTERNS = [re.compile(p) for p in (
+    r'(?:thank you|thanks)(?: (?:so|very) much)?(?: (?:for watching|everyone|guys))?',
+    r'you', r'bye(?: bye)?', r'oh', r'hmm+', r'mm+ hmm',
+    r'(?:we ll|well) be (?:right )?back', r'to be continued',
+    r'(?:(?:dramatic|upbeat|soft|gentle|suspenseful|tense|ominous|sad|cheerful|eerie|intense|mellow) )?music(?: (?:playing|continues|swells|fades))?',
+    r'(?:applause|laughter|laughing|crickets(?: chirping)?|silence|throwing(?: throwing)*|sighs|gasps)',
 )]
 
 
@@ -911,6 +994,89 @@ def _drop_credit_cues(segments: list) -> tuple:
             keep.append(segments[i])
             i += 1
     return keep, removed
+
+
+def _is_suspect(text: str) -> bool:
+    t = " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+    if not t:
+        return bool(text.strip())  # only symbols, e.g. "♪ ♪"
+    return any(p.fullmatch(t) for p in _SUSPECT_PATTERNS)
+
+
+# Loop check: a raw whisper.cpp segment whose text compresses this well is a phrase repeating itself
+# ("I didn't know what I was going to do" x4), the same test OpenAI's Whisper uses to reject a window.
+# It also catches loops broken by pauses, which the back-to-back phrase rule (_collapse_repeated_phrases) misses.
+_LOOP_COMPRESSION = 2.4
+_LOOP_MIN_CHARS   = 40
+
+
+def _compression_ratio(text: str) -> float:
+    b = text.encode("utf-8")
+    return len(b) / max(1, len(zlib.compress(b)))
+
+
+def _drop_loop_segments(transcription: list) -> tuple:
+    """Remove whisper.cpp segments whose text is a loop. Returns (segments, removed)."""
+    kept = [seg for seg in transcription
+            if not (len(seg.get('text', '').strip()) >= _LOOP_MIN_CHARS
+                    and _compression_ratio(seg.get('text', '').strip()) > _LOOP_COMPRESSION)]
+    return kept, len(transcription) - len(kept)
+
+
+# Speech check: cues with no speech under them (Silero VAD) are dropped when Whisper was also unsure
+# of them, or when they are a phrase it typically invents. Music-only stretches are where Whisper
+# makes things up; Silero ignores most instrumental music.
+_SPEECH_PAD_SECS  = 0.3    # cue/speech overlap tolerance
+_NOSPEECH_MAX_P   = 0.60   # mean word confidence below this, with no speech, drops the cue
+_SUSPECT_MAX_P    = 0.50   # a suspect phrase is dropped below this confidence even over speech
+
+
+def _speech_overlap(start: float, end: float, speech: list) -> float:
+    """Seconds of detected speech within [start, end] (padded)."""
+    lo, hi = start - _SPEECH_PAD_SECS, end + _SPEECH_PAD_SECS
+    return sum(max(0.0, min(hi, e) - max(lo, s)) for s, e in speech if e > lo and s < hi)
+
+
+def _drop_unsupported_cues(segments: list, speech: list) -> tuple:
+    """Drop cues that only Whisper heard. speech: [(start, end)] from Silero VAD. Returns (segments, removed)."""
+    kept = []
+    for seg in segments:
+        p = seg.get("p")
+        no_speech = _speech_overlap(seg["start"], seg["end"], speech) <= 0
+        suspect = _is_suspect(seg["text"])
+        if (no_speech and (suspect or (p is not None and p < _NOSPEECH_MAX_P))) or \
+           (suspect and p is not None and p < _SUSPECT_MAX_P):
+            logging.debug(f"Dropped unsupported cue at {seg['start']:.1f}s (p={p}, speech={not no_speech}): {seg['text']!r}")
+            continue
+        kept.append(seg)
+    return kept, len(segments) - len(kept)
+
+
+def _quality_report(segments: list, duration: float, removed: dict, display_name: str = "") -> dict:
+    """Summarize a finished job and log a warning when the result looks wrong."""
+    words = sum(len(s["text"].split()) for s in segments)
+    ps = [s["p"] for s in segments if "p" in s]
+    minutes = max(duration, 1.0) / 60
+    q = {"cues": len(segments), "words": words, "words_per_min": round(words / minutes, 1),
+         "mean_p": round(sum(ps) / len(ps), 3) if ps else None,
+         "low_conf_cues": sum(p < 0.5 for p in ps), "removed": {k: v for k, v in removed.items() if v}}
+    flags = []
+    if duration >= 120 and not segments:
+        flags.append("no subtitles")
+    elif duration >= 600 and q["words_per_min"] < 10:
+        flags.append(f"very few words ({q['words_per_min']}/min)")
+    if q["mean_p"] is not None and q["mean_p"] < 0.55:
+        flags.append(f"low confidence (mean {q['mean_p']})")
+    if removed.get("loops", 0) >= 5:
+        flags.append(f"{removed['loops']} looping passages removed")
+    q["flags"] = flags
+    where = f" for {display_name}" if display_name else ""
+    removed_txt = ", ".join(f"{v} {k}" for k, v in q["removed"].items()) or "nothing"
+    logging.info(f"Quality{where}: {q['cues']} cues, {q['words_per_min']} words/min, mean confidence "
+                 f"{q['mean_p'] if q['mean_p'] is not None else 'n/a'}, removed {removed_txt}")
+    if flags:
+        logging.warning(f"Check the subtitles{where}: {'; '.join(flags)} (wrong language, music-only audio, or a bad file)")
+    return q
 
 
 def _log_hallucinations(repeats: int, credits: int, display_name: str) -> None:
@@ -1940,12 +2106,21 @@ def _wcp_tokens_to_words(transcription: list) -> list:
                 text = _WCP_SPEAKER_DASH.sub('', stripped).strip()
                 if text:
                     words.append({'word': text, 'start': t_from, 'end': t_to})
+                    if 'p' in tok:
+                        words[-1]['_ps'] = [tok['p']]
                     force_new = False
             else:
                 # continuation token: keep it verbatim (it may start with a hyphen, "-note")
                 words[-1]['word'] += stripped
                 words[-1]['end'] = t_to
+                if 'p' in tok and '_ps' in words[-1]:
+                    words[-1]['_ps'].append(tok['p'])
 
+    # a word's confidence is the mean probability of its tokens (whisper.cpp "p")
+    for w in words:
+        ps = w.pop('_ps', None)
+        if ps:
+            w['p'] = sum(ps) / len(ps)
     return words
 
 
@@ -1974,6 +2149,32 @@ def _ensure_whispercpp_vad_model() -> str:
     except Exception as e:
         logging.warning(f"VAD_FILTER is on but the whisper.cpp VAD model is unavailable ({e}); continuing without VAD")
         return ''
+
+
+_vad_cli_path = os.getenv('WHISPER_VAD_CLI_PATH', 'whisper-vad-speech-segments')
+_VAD_SEGMENT_RE = re.compile(r"start = ([\d.]+), end = ([\d.]+)")
+
+
+def _vad_speech_segments(audio_path: str):
+    """Speech stretches [(start, end)] in seconds from Silero VAD (whisper-vad-speech-segments).
+    None when the tool or model isn't available, so callers skip the speech check."""
+    cli = shutil.which(_vad_cli_path)
+    if not cli:
+        return None
+    model = _ensure_whispercpp_vad_model()
+    if not model:
+        return None
+    try:
+        r = subprocess.run([cli, '-vm', model, '-f', audio_path, '-t', str(min(4, whispercpp_threads())), '-np'],
+                           capture_output=True, text=True, timeout=900)
+    except Exception as e:
+        logging.warning(f"Speech detection failed ({e}); skipping the speech check")
+        return None
+    if r.returncode != 0:
+        logging.warning(f"Speech detection failed (exit {r.returncode}); skipping the speech check")
+        return None
+    # the tool prints centiseconds
+    return [(float(a) / 100, float(b) / 100) for a, b in _VAD_SEGMENT_RE.findall(r.stdout)]
 
 
 def _whispercpp_device_args() -> list:
@@ -2147,6 +2348,14 @@ def detect_language_whispercpp(wav_bytes: bytes) -> str:
 _SILENCE_RMS = 10 ** (-55 / 20)  # -55 dBFS: far below any dialogue, above digital silence and hiss
 
 
+def _wav_duration(audio_bytes: bytes) -> float:
+    try:
+        with wave.open(io.BytesIO(audio_bytes)) as wf:
+            return wf.getnframes() / float(wf.getframerate())
+    except Exception:
+        return 0.0
+
+
 def _drop_silent_segments(segments: list, audio_bytes: bytes, display_name: str = "") -> list:
     """Drop cues whose stretch of audio is effectively silent.
 
@@ -2219,6 +2428,10 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
 
         detected_language = data.get('result', {}).get('language', language or '')
         transcription = data.get('transcription', [])
+        removed, speech = {}, None
+        if hallucination_filter:
+            transcription, removed["loops"] = _drop_loop_segments(transcription)
+            speech = _vad_speech_segments(audio_path)
         words = _wcp_tokens_to_words(transcription)
 
         if words:
@@ -2241,8 +2454,19 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
                 segments, credits = _drop_credit_cues(segments)
                 _log_hallucinations(0, credits, display_name)
 
+        if speech is not None:
+            segments, removed["unsupported"] = _drop_unsupported_cues(segments, speech)
+            if removed["unsupported"]:
+                logging.info(f"Removed {removed['unsupported']} cue(s) with no speech under them in {display_name} (Whisper hallucinations)")
+        if removed.get("loops"):
+            logging.info(f"Removed {removed['loops']} looping passage(s) in {display_name} (Whisper hallucinations)")
+        before = len(segments)
         segments = _drop_silent_segments(segments, audio_bytes, display_name)
-        return TranscriptionResult(segments=segments, language=detected_language)
+        removed["silent"] = before - len(segments)
+        quality = _quality_report(segments, _wav_duration(audio_bytes), removed, display_name)
+        for seg in segments:
+            seg.pop("p", None)  # internal; outputs carry only start/end/text
+        return TranscriptionResult(segments=segments, language=detected_language, quality=quality)
 
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -2913,6 +3137,25 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
 
     task_queue.put(task)
     return True
+
+def restore_queue() -> int:
+    """Queue again the file jobs saved before the last shutdown. Normal skip rules apply, so a file
+    that got subtitles meanwhile (or no longer exists) is left alone. Returns how many were queued."""
+    saved = task_queue.take_saved()
+    queued = 0
+    for rec in saved:
+        path = rec.pop("path")
+        rec.pop("type", None)
+        ttype = rec.pop("transcribe_or_translate", None) or transcribe_or_translate
+        lang = LanguageCode.from_string(rec.pop("force_language", None) or "")
+        try:
+            if os.path.isfile(path) and gen_subtitles_queue(path, ttype, lang, **rec):
+                queued += 1
+        except Exception as e:
+            logging.warning(f"Couldn't restore queued job {path}: {e}")
+    if saved:
+        logging.info(f"Restored {queued} of {len(saved)} queued file(s) from the last run")
+    return queued
 
 def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=None) -> bool:
     """

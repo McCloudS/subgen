@@ -64,10 +64,10 @@ RUN set -eux; \
     fi; \
     cmake -B build -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON \
           -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CCACHE=OFF $cpu_flags $flags; \
-    cmake --build build -j"$(nproc)" --target whisper-cli; \
+    cmake --build build -j"$(nproc)" --target whisper-cli whisper-vad-speech-segments; \
     # With GGML_BACKEND_DL the CPU/GPU backends are .so files loaded from the executable's directory
     mkdir -p /out; \
-    cp build/bin/whisper-cli /out/; \
+    cp build/bin/whisper-cli build/bin/whisper-vad-speech-segments /out/; \
     find build -name '*.so*' -exec cp -a {} /out/ \;; \
     if [ "$GGML_BACKEND" = "cuda" ] && [ "$BUNDLE_CUDA_LIBS" = "1" ]; then \
         cp -a /usr/local/cuda/lib64/libcudart.so.12* /usr/local/cuda/lib64/libcublas.so.12* \
@@ -100,6 +100,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 COPY --from=build /out/ /opt/whisper/
 RUN echo /opt/whisper > /etc/ld.so.conf.d/whisper.conf && ldconfig && \
     ln -s /opt/whisper/whisper-cli /usr/local/bin/whisper-cli && \
+    ln -s /opt/whisper/whisper-vad-speech-segments /usr/local/bin/whisper-vad-speech-segments && \
     whisper-cli --help >/dev/null 2>&1
 
 RUN python3 -m venv /opt/venv
