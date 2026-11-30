@@ -114,9 +114,13 @@ class TestSpeechCheck:
         c = self.cue(20.2, 21, "Trailing word", 0.3)
         assert subgen._drop_unsupported_cues([c], self.speech) == ([c], 0)
 
-    @pytest.mark.parametrize("text", ["Thank you so much.", "You", "(dramatic music)", "Upbeat music playing", "Crickets chirping", "Throwing, throwing."])
+    @pytest.mark.parametrize("text", ["Thank you so much.", "You", "(dramatic music)", "Upbeat music playing", "Crickets chirping", "Throwing, throwing.", "♪ ♪", "♪♪"])
     def test_suspect_patterns(self, text):
         assert subgen._is_suspect(text)
+
+    def test_ordinary_line_not_suspect(self):
+        assert not subgen._is_suspect("Thank you for the lift, Rory.")
+        assert not subgen._is_suspect("")
 
     def test_vad_tool_missing_returns_none(self, monkeypatch):
         monkeypatch.setattr(subgen.shutil, "which", lambda name: None)

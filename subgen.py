@@ -998,7 +998,9 @@ def _drop_credit_cues(segments: list) -> tuple:
 
 def _is_suspect(text: str) -> bool:
     t = " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
-    return bool(t) and any(p.fullmatch(t) for p in _SUSPECT_PATTERNS)
+    if not t:
+        return bool(text.strip())  # only symbols, e.g. "♪ ♪"
+    return any(p.fullmatch(t) for p in _SUSPECT_PATTERNS)
 
 
 # Loop check: a raw whisper.cpp segment whose text compresses this well is a phrase repeating itself
