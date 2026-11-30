@@ -3,6 +3,7 @@ import sys
 import os
 import threading
 import time
+import json
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
@@ -127,3 +128,65 @@ class TestConcurrency:
             t.join()
 
         assert sum(successes) == 1, "Exactly one put should succeed for the same path"
+
+
+class TestPersistence:
+    """File jobs survive a restart through the queue file; uploads don't."""
+
+    def test_file_job_saved_until_done(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.put(_task("/tv/a.mkv"))
+        assert [r["path"] for r in json.loads(f.read_text())] == ["/tv/a.mkv"]
+        item = q.get()
+        assert json.loads(f.read_text()), "an in-progress job stays saved until it finishes"
+        q.mark_done(item)
+        assert json.loads(f.read_text()) == []
+
+    def test_uploads_not_saved(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.put({"path": "abc123", "type": "asr", "audio_content": b"x"})
+        q.put({"path": "def456", "type": "detect_language", "audio_content": b"x"})
+        assert not f.exists() or json.loads(f.read_text()) == []
+
+    def test_record_is_json_safe(self, tmp_path):
+        f = tmp_path / "queue.json"
+        q = DeduplicatedQueue(persist_path=str(f))
+        q.put({"path": "/tv/a.mkv", "type": "transcribe", "transcribe_or_translate": "translate",
+               "force_language": subgen.LanguageCode.from_string("de"), "audio_tracks": [{"x": object()}],
+               "plex_item_id": "42"})
+        rec = json.loads(f.read_text())[0]
+        assert rec == {"path": "/tv/a.mkv", "type": "transcribe", "transcribe_or_translate": "translate",
+                       "force_language": "de", "plex_item_id": "42"}
+
+    def test_take_saved_reads_and_clears(self, tmp_path):
+        f = tmp_path / "queue.json"
+        f.write_text(json.dumps([{"path": "/tv/a.mkv", "type": "transcribe"}, {"nope": 1}]))
+        q = DeduplicatedQueue(persist_path=str(f))
+        assert q.take_saved() == [{"path": "/tv/a.mkv", "type": "transcribe"}]
+        assert json.loads(f.read_text()) == []
+
+    def test_unreadable_file_ignored(self, tmp_path):
+        f = tmp_path / "queue.json"
+        f.write_text("{broken")
+        assert DeduplicatedQueue(persist_path=str(f)).take_saved() == []
+
+    def test_no_path_means_memory_only(self, tmp_path):
+        q = DeduplicatedQueue()
+        q.put(_task("/tv/a.mkv"))
+        assert q.take_saved() == []
+
+    def test_restore_queue_requeues_existing_files(self, tmp_path, monkeypatch):
+        video = tmp_path / "a.mkv"
+        video.write_bytes(b"")
+        f = tmp_path / "queue.json"
+        f.write_text(json.dumps([
+            {"path": str(video), "type": "transcribe", "transcribe_or_translate": "translate", "force_language": "de", "plex_item_id": "7"},
+            {"path": str(tmp_path / "gone.mkv"), "type": "transcribe"},
+        ]))
+        calls = []
+        monkeypatch.setattr(subgen, "task_queue", DeduplicatedQueue(persist_path=str(f)))
+        monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda p, t, l, **kw: calls.append((p, t, l, kw)) or True)
+        assert subgen.restore_queue() == 1
+        assert calls == [(str(video), "translate", subgen.LanguageCode.from_string("de"), {"plex_item_id": "7"})]

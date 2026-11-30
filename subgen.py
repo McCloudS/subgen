@@ -148,6 +148,10 @@ path_mapping_to = os.getenv('PATH_MAPPING_TO', r'/Volumes/TV')
 model_location = os.getenv('MODEL_PATH', './models')
 monitor = convert_to_bool(os.getenv('MONITOR', False))
 skip_startup_scan = convert_to_bool(os.getenv('SKIP_STARTUP_SCAN', False))
+# File-based jobs (folder scans, Plex/Jellyfin/Emby/Tautulli webhooks) are saved here so a restart
+# picks them up again. Uploads (Bazarr /asr, /detect-language) aren't: their client is gone after a
+# restart. Set QUEUE_FILE to an empty value to keep the queue in memory only.
+queue_file = os.getenv('QUEUE_FILE', os.path.join(model_location, 'subgen_queue.json'))
 transcribe_folders = os.getenv('TRANSCRIBE_FOLDERS', '')
 transcribe_or_translate = os.getenv('TRANSCRIBE_OR_TRANSLATE', 'transcribe').lower()
 clear_vram_on_complete = convert_to_bool(os.getenv('CLEAR_VRAM_ON_COMPLETE', True))
@@ -272,11 +276,14 @@ AUDIO_EXTENSIONS = (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if transcribe_folders:
-        if skip_startup_scan:
-            logging.info("SKIP_STARTUP_SCAN is enabled — skipping the startup scan of existing files.")
-        else:
-            threading.Thread(target=transcribe_existing, args=(transcribe_folders,), daemon=True).start()
+    def startup_jobs():
+        restore_queue()  # jobs left over from the last run go first
+        if transcribe_folders:
+            if skip_startup_scan:
+                logging.info("SKIP_STARTUP_SCAN is enabled — skipping the startup scan of existing files.")
+            else:
+                transcribe_existing(transcribe_folders)
+    threading.Thread(target=startup_jobs, daemon=True).start()
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -355,13 +362,52 @@ def generate_audio_hash(audio_content: bytes, task: str = None, language: str = 
 # REFACTORED DEDUPLICATED QUEUE WITH BETTER TRACKING
 # ============================================================================
 
+_PERSIST_TYPES = ("transcribe", "detect_language")
+
+
+def _persist_record(item: dict):
+    """The JSON-safe part of a file-based job, or None for jobs that can't be resumed (uploads)."""
+    if "audio_content" in item or item.get("type", "transcribe") not in _PERSIST_TYPES:
+        return None
+    rec = {}
+    for k, v in item.items():
+        if k == "audio_tracks":
+            continue  # re-probed when the job is queued again
+        if k == "force_language":
+            v = v.to_iso_639_1() if isinstance(v, LanguageCode) and v else None
+        if v is None or isinstance(v, (str, int, float, bool)):
+            rec[k] = v
+    return rec
+
+
 class DeduplicatedQueue(queue.PriorityQueue):
-    """Queue that prevents duplicates, handles priority, and tracks status."""
-    def __init__(self):
+    """Queue that prevents duplicates, handles priority, and tracks status.
+
+    With persist_path, file-based jobs (queued or in progress) are written to that JSON file so
+    restore_queue() can queue them again after a restart."""
+    def __init__(self, persist_path: str = None):
         super().__init__()
         self._queued = set()     # Tracks task IDs waiting in queue
         self._processing = set() # Tracks task IDs currently being handled
         self._lock = Lock()
+        self._persist_path = persist_path or None
+        self._persisted = {}     # path -> record, in queue order
+        self._persist_warned = False
+
+    def _save(self):
+        """Write the persisted jobs. Caller holds self._lock."""
+        if not self._persist_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
+            tmp = self._persist_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(list(self._persisted.values()), f)
+            os.replace(tmp, self._persist_path)
+        except Exception as e:
+            if not self._persist_warned:
+                logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
+                self._persist_warned = True
 
     def put(self, item, block=True, timeout=None):
         with self._lock:
@@ -374,6 +420,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 # PriorityQueue requires a tuple: (priority, tie_breaker, item)
                 super().put((priority, time.time(), item), block, timeout)
                 self._queued.add(task_id)
+                rec = _persist_record(item) if self._persist_path else None
+                if rec is not None:
+                    self._persisted[task_id] = rec
+                    self._save()
                 return True
             return False
 
@@ -390,6 +440,22 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self._lock:
             task_id = item["path"]
             self._processing.discard(task_id)
+            if self._persisted.pop(task_id, None) is not None:
+                self._save()
+
+    def take_saved(self) -> list:
+        """Read and clear the jobs saved by a previous run."""
+        if not self._persist_path or not os.path.isfile(self._persist_path):
+            return []
+        try:
+            with open(self._persist_path, encoding="utf-8") as f:
+                saved = json.load(f)
+        except Exception as e:
+            logging.warning(f"Ignoring unreadable queue file {self._persist_path}: {e}")
+            saved = []
+        with self._lock:
+            self._save()  # rewrite with only what this run has queued so far
+        return [r for r in saved if isinstance(r, dict) and r.get("path")]
 
     def is_idle(self):
         with self._lock:
@@ -409,7 +475,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
             return list(self._processing)
 
 # Start queue
-task_queue = DeduplicatedQueue()
+task_queue = DeduplicatedQueue(persist_path=queue_file)
 
 # ============================================================================
 # TRANSCRIPTION WORKER
@@ -2913,6 +2979,25 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
 
     task_queue.put(task)
     return True
+
+def restore_queue() -> int:
+    """Queue again the file jobs saved before the last shutdown. Normal skip rules apply, so a file
+    that got subtitles meanwhile (or no longer exists) is left alone. Returns how many were queued."""
+    saved = task_queue.take_saved()
+    queued = 0
+    for rec in saved:
+        path = rec.pop("path")
+        rec.pop("type", None)
+        ttype = rec.pop("transcribe_or_translate", None) or transcribe_or_translate
+        lang = LanguageCode.from_string(rec.pop("force_language", None) or "")
+        try:
+            if os.path.isfile(path) and gen_subtitles_queue(path, ttype, lang, **rec):
+                queued += 1
+        except Exception as e:
+            logging.warning(f"Couldn't restore queued job {path}: {e}")
+    if saved:
+        logging.info(f"Restored {queued} of {len(saved)} queued file(s) from the last run")
+    return queued
 
 def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=None) -> bool:
     """

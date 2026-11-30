@@ -318,44 +318,14 @@ class TestSkipStartupScan:
             "the flag belongs at the lifespan call site so /batch still works"
         )
 
-    def test_lifespan_skips_thread_when_skip_enabled(self, monkeypatch, tmp_path):
-        """With SKIP_STARTUP_SCAN=True, lifespan must not spawn the scan thread."""
-        monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path))
-        monkeypatch.setattr(subgen, "skip_startup_scan", True)
-
-        spawned = []
-        monkeypatch.setattr(subgen, "transcribe_existing", lambda *a, **k: spawned.append(a))
-
-        import threading as _threading
-        original_thread = _threading.Thread
-
-        threads_started = []
+    def _run_startup(self, monkeypatch):
+        """Run lifespan, then the startup thread's target inline. Returns (scans, restores)."""
+        scans, restores, targets = [], [], []
+        monkeypatch.setattr(subgen, "transcribe_existing", lambda *a, **k: scans.append(a))
+        monkeypatch.setattr(subgen, "restore_queue", lambda: restores.append(1))
 
         def fake_thread(*args, **kwargs):
-            t = original_thread(*args, **kwargs)
-            threads_started.append(kwargs.get("target") or args[0])
-            return t
-
-        with patch("subgen.threading.Thread", side_effect=fake_thread):
-            import asyncio
-            async def run():
-                async with subgen.lifespan(subgen.app):
-                    pass
-            asyncio.run(run())
-
-        assert subgen.transcribe_existing not in [fn for fn in threads_started], (
-            "lifespan must not start the scan thread when SKIP_STARTUP_SCAN=True"
-        )
-
-    def test_lifespan_starts_thread_when_skip_disabled(self, monkeypatch, tmp_path):
-        """With SKIP_STARTUP_SCAN=False, lifespan must spawn the scan thread."""
-        monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path))
-        monkeypatch.setattr(subgen, "skip_startup_scan", False)
-
-        threads_started = []
-
-        def fake_thread(*args, **kwargs):
-            threads_started.append(kwargs.get("target"))
+            targets.append(kwargs.get("target"))
             m = MagicMock()
             m.start = MagicMock()
             return m
@@ -366,7 +336,22 @@ class TestSkipStartupScan:
                 async with subgen.lifespan(subgen.app):
                     pass
             asyncio.run(run())
+        for t in targets:
+            t()
+        return scans, restores
 
-        assert subgen.transcribe_existing in threads_started, (
-            "lifespan must start the scan thread when SKIP_STARTUP_SCAN=False"
-        )
+    def test_lifespan_skips_scan_when_skip_enabled(self, monkeypatch, tmp_path):
+        """With SKIP_STARTUP_SCAN=True, startup must not scan the folders."""
+        monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path))
+        monkeypatch.setattr(subgen, "skip_startup_scan", True)
+        scans, restores = self._run_startup(monkeypatch)
+        assert scans == [], "lifespan must not scan when SKIP_STARTUP_SCAN=True"
+        assert restores == [1], "saved queue jobs are restored even when the scan is skipped"
+
+    def test_lifespan_scans_when_skip_disabled(self, monkeypatch, tmp_path):
+        """With SKIP_STARTUP_SCAN=False, startup restores saved jobs, then scans."""
+        monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path))
+        monkeypatch.setattr(subgen, "skip_startup_scan", False)
+        scans, restores = self._run_startup(monkeypatch)
+        assert scans == [(str(tmp_path),)], "lifespan must scan when SKIP_STARTUP_SCAN=False"
+        assert restores == [1]

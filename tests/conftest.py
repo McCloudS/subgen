@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 # Keep tests hermetic: with TRANSCRIBE_BACKEND=auto, a whisper-cli on PATH would select
 # whisper.cpp and download real models. Tests that need whisper.cpp set it explicitly.
 os.environ.setdefault("TRANSCRIBE_BACKEND", "faster-whisper")
+os.environ.setdefault("QUEUE_FILE", "")  # tests that want persistence pass their own path
 
 # ---------------------------------------------------------------------------
 # Mock heavy dependencies that are not installed in CI
