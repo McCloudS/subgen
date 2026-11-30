@@ -64,12 +64,13 @@ import time
 import wave
 import xml.etree.ElementTree as ET
 import zlib
-from collections import OrderedDict
-from contextlib import asynccontextmanager
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Event, Lock, Timer
-from typing import Union
+from typing import NamedTuple, Optional, Union
 
 import ffmpeg
 import numpy as np
@@ -3524,6 +3525,70 @@ def has_internal_subtitle_in_language(video_file: str, target_language: Language
                 return True
     return False
 
+_SUBTITLE_EXTENSIONS = ('.srt', '.vtt', '.sub', '.ass', '.ssa', '.idx', '.sbv', '.pgs', '.ttml', '.lrc')
+
+class _SubtitleDir(NamedTuple):
+    """What the external subtitle check needs from one directory listing."""
+    error: Optional[OSError]  # set when the directory could not be listed
+    files: list[str]          # names of subtitle-extension files
+    subdirs: list[str]        # names of subdirectories
+
+def _read_subtitle_dir(folder: str) -> _SubtitleDir:
+    """One os.scandir of `folder`, keeping only subtitle-extension files and subdirectories."""
+    try:
+        with os.scandir(folder) as it:
+            dir_entries = list(it)
+    except OSError as e:
+        return _SubtitleDir(e, [], [])
+    files, subdirs = [], []
+    for entry in dir_entries:
+        try:
+            # is_file()/is_dir() follow symlinks, like os.path.isfile/isdir.
+            if entry.name.endswith(_SUBTITLE_EXTENSIONS) and entry.is_file():
+                files.append(entry.name)
+            elif entry.is_dir():
+                subdirs.append(entry.name)
+        except OSError:
+            pass  # os.path.isfile/isdir report unreadable entries as False
+    return _SubtitleDir(None, files, subdirs)
+
+class _ScanDirCache:
+    """Directory listings shared by every subtitle check during one startup scan.
+
+    A scan checks each media file against its folder and that folder's subdirectories, so
+    uncached, a folder with N media files and M subdirectories takes N * (M + 1) listings.
+    """
+    def __init__(self):
+        self._listings = {}
+        self._subdirs_to_search = {}
+
+    def listing(self, folder: str) -> _SubtitleDir:
+        if folder not in self._listings:
+            self._listings[folder] = _read_subtitle_dir(folder)
+        return self._listings[folder]
+
+    def subdirs_to_search(self, folder: str) -> list:
+        """Subdirectories that hold subtitle files or could not be listed; the others can neither
+        match nor log a warning, so the search skips them."""
+        if folder not in self._subdirs_to_search:
+            self._subdirs_to_search[folder] = [
+                name for name in self.listing(folder).subdirs
+                if (child := self.listing(os.path.join(folder, name))).error is not None or child.files
+            ]
+        return self._subdirs_to_search[folder]
+
+# Thread-local, so webhook, watcher and worker threads never see a scan's cache and always list
+# directories afresh.
+_scan_dir_cache = threading.local()
+
+@contextmanager
+def _dir_cache_scan():
+    _scan_dir_cache.cache = _ScanDirCache()
+    try:
+        yield
+    finally:
+        _scan_dir_cache.cache = None
+
 def has_external_subtitle_in_language(video_file: str, target_language: LanguageCode, recursion: bool = True, only_match_subgen_subtitles: bool = False) -> bool:
     """Checks if the given folder has a subtitle file with the given language.
     Args:
@@ -3534,59 +3599,56 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
     Returns:
         bool: True if a matching subtitle file is found, False otherwise.
     """
-    subtitle_extensions = {'.srt', '.vtt', '.sub', '.ass', '.ssa', '.idx', '.sbv', '.pgs', '.ttml', '.lrc'}
-
     video_folder = os.path.dirname(video_file)
     video_name = os.path.splitext(os.path.basename(video_file))[0]
 
-    try:
-        dir_entries = os.listdir(video_folder)
-    except OSError as e:
-        logging.warning(f"Could not list directory {video_folder}: {e}")
+    cache = getattr(_scan_dir_cache, "cache", None)
+    listing = cache.listing(video_folder) if cache is not None else _read_subtitle_dir(video_folder)
+    if listing.error is not None:
+        logging.warning(f"Could not list directory {video_folder}: {listing.error}")
         return False
-    for file_name in dir_entries:
-        file_path = os.path.join(video_folder, file_name)
 
-        # If it's a file and has a subtitle extension
-        if os.path.isfile(file_path) and file_path.endswith(tuple(subtitle_extensions)):
-            subtitle_name, ext = os.path.splitext(file_name)
+    for file_name in listing.files:
+        subtitle_name, ext = os.path.splitext(file_name)
 
-            # Ensure the subtitle name starts with the video name
-            if not subtitle_name.startswith(video_name):
-                continue
+        # Ensure the subtitle name starts with the video name
+        if not subtitle_name.startswith(video_name):
+            continue
 
-            # Extract parts after video filename
-            subtitle_parts = subtitle_name[len(video_name):].lstrip(".").split(".")
+        # Extract parts after video filename
+        subtitle_parts = subtitle_name[len(video_name):].lstrip(".").split(".")
 
-            # Forced subtitles only cover a small portion of dialogue, so (as with
-            # embedded forced tracks) they don't count as full coverage. Check the
-            # parts list rather than the raw name so both "Movie.en.forced.srt" and
-            # "Movie.forced.en.srt" match, and a title containing "forced" doesn't.
-            if ignore_forced_subtitles and any(part.lower() == "forced" for part in subtitle_parts):
-                logging.debug(f"Skipping forced subtitle file {file_name} for {video_file}")
-                continue
+        # Forced subtitles only cover a small portion of dialogue, so (as with
+        # embedded forced tracks) they don't count as full coverage. Check the
+        # parts list rather than the raw name so both "Movie.en.forced.srt" and
+        # "Movie.forced.en.srt" match, and a title containing "forced" doesn't.
+        if ignore_forced_subtitles and any(part.lower() == "forced" for part in subtitle_parts):
+            logging.debug(f"Skipping forced subtitle file {file_name} for {video_file}")
+            continue
 
-            # Check for "subgen"
-            has_subgen = "subgen" in subtitle_parts
+        # Check for "subgen"
+        has_subgen = "subgen" in subtitle_parts
 
-            # When audio language is unknown, decide based on whether this subtitle counts.
-            if target_language == LanguageCode.NONE:
-                if only_match_subgen_subtitles:
-                    if has_subgen:
-                        return True   # Subgen subtitle exists → counts as covered → skip
-                    continue          # Non-subgen subtitle → ignore, keep looking
-                return True           # Any subtitle found → skip
+        # When audio language is unknown, decide based on whether this subtitle counts.
+        if target_language == LanguageCode.NONE:
+            if only_match_subgen_subtitles:
+                if has_subgen:
+                    return True   # Subgen subtitle exists → counts as covered → skip
+                continue          # Non-subgen subtitle → ignore, keep looking
+            return True           # Any subtitle found → skip
 
-            # Check if the subtitle file matches the target language
-            if is_valid_subtitle_language(subtitle_parts, target_language):
-                if only_match_subgen_subtitles and not has_subgen:
-                    continue  # Ignore non-subgen subtitles if flag is set
-                logging.debug(f"Found matching subtitle: {file_name} for language {target_language.name} (subgen={has_subgen})")
-                return True
+        # Check if the subtitle file matches the target language
+        if is_valid_subtitle_language(subtitle_parts, target_language):
+            if only_match_subgen_subtitles and not has_subgen:
+                continue  # Ignore non-subgen subtitles if flag is set
+            logging.debug(f"Found matching subtitle: {file_name} for language {target_language.name} (subgen={has_subgen})")
+            return True
 
-        # Recursively search subfolders
-        elif os.path.isdir(file_path) and recursion:
-            if has_external_subtitle_in_language(os.path.join(file_path, os.path.basename(video_file)), target_language, False, only_match_subgen_subtitles):
+    # Search one level of subfolders, as for e.g. a "Subs" folder next to the video
+    if recursion:
+        subdirs = cache.subdirs_to_search(video_folder) if cache is not None else listing.subdirs
+        for name in subdirs:
+            if has_external_subtitle_in_language(os.path.join(video_folder, name, os.path.basename(video_file)), target_language, False, only_match_subgen_subtitles):
                 return True
 
     return False
@@ -3931,7 +3993,82 @@ class NewFileHandler(FileSystemEventHandler):
         self.handle_event(event)
 
 
+def _probe_workers() -> int:
+    """PROBE_WORKERS: threads that pre-warm the probe cache during a scan; <=1 disables prefetch."""
+    if hasattr(os, "process_cpu_count"):
+        usable = os.process_cpu_count()
+    elif hasattr(os, "sched_getaffinity"):
+        usable = len(os.sched_getaffinity(0))
+    else:
+        usable = os.cpu_count()
+    default = min(4, usable or 1)
+    value = os.getenv('PROBE_WORKERS')
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        logging.warning(f"Invalid PROBE_WORKERS={value!r}, using {default}")
+        return default
+
+# How many files the prefetching walk may run ahead of the decision loop, per worker. Keeps the
+# probed-but-unused entries far below probe_cache.MEMO_SIZE so they are not evicted before use.
+_PROBE_LOOKAHEAD_PER_WORKER = 8
+
+def _walk_unskipped(path, onerror):
+    """os.walk(path), skipping directories that contain SKIP_MARKER along with their subtree."""
+    for root, dirs, files in os.walk(path, onerror=onerror):
+        if SKIP_MARKER in files:
+            logging.info(f"Skipping (skip marker present): {root}")
+            dirs.clear()
+            continue
+        yield root, files
+
+def _walk_with_prefetch(path, onerror, workers):
+    """Yields (root, files) like _walk_unskipped and, with workers > 1, probes files ahead.
+
+    Probes for up to workers * _PROBE_LOOKAHEAD_PER_WORKER media files are submitted to a thread
+    pool before the consumer reaches them, so the cache is warm when the decision loop does. A
+    failed probe is simply not cached and the decision loop re-probes it.
+    """
+    walker = _walk_unskipped(path, onerror)
+    if workers <= 1:
+        yield from walker
+        return
+
+    window = workers * _PROBE_LOOKAHEAD_PER_WORKER
+    pending = deque()  # (root, files, probes submitted) for directories walked but not yet yielded
+    ahead = 0          # probes submitted for the directories in `pending`
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe-prefetch")
+    try:
+        while True:
+            # The len(pending) bound stops directories without media from being walked unboundedly.
+            while ahead < window and len(pending) < window:
+                item = next(walker, None)
+                if item is None:
+                    break
+                root, files = item
+                submitted = 0
+                for file in files:
+                    if has_video_extension(file) or has_audio_extension(file):
+                        pool.submit(probe_cache.get_facts, path_mapping(os.path.join(root, file)), ffmpeg.probe)
+                        submitted += 1
+                pending.append((root, files, submitted))
+                ahead += submitted
+            if not pending:
+                return
+            root, files, submitted = pending.popleft()
+            ahead -= submitted
+            yield root, files
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
 def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
+    # The directory listing cache is only valid for the duration of one scan.
+    with _dir_cache_scan():
+        return _transcribe_existing(transcribe_folders, forceLanguage)
+
+def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
     transcribe_folders = transcribe_folders.split("|")
     logging.info("Starting to search folders to see if we need to create subtitles.")
     logging.debug("The folders are:")
@@ -3944,6 +4081,7 @@ def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langua
         summary["errors"] += 1
         logging.warning(f"Cannot read {err.filename}: {err.strerror}. Check that PUID/PGID can read this folder.")
 
+    workers = _probe_workers()
     for path in transcribe_folders:
         logging.debug(path)
         found_before, queued_before = summary["files_found"], summary["queued"]
@@ -3952,16 +4090,13 @@ def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langua
             logging.warning(f"{path} does not exist inside the container. Check your volume mapping and the path you passed.")
             summary["folders"].append({"path": path, "files_found": 0, "queued": 0, "exists": False})
             continue
-        for root, dirs, files in os.walk(path, onerror=_walk_error):
-            if SKIP_MARKER in files:
-                logging.info(f"Skipping (skip marker present): {root}")
-                dirs.clear()
-                continue
-            for file in files:
-                summary["files_found"] += 1
-                file_path = os.path.join(root, file)
-                if gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate, forceLanguage):
-                    summary["queued"] += 1
+        with closing(_walk_with_prefetch(path, _walk_error, workers)) as walk:
+            for root, files in walk:
+                for file in files:
+                    summary["files_found"] += 1
+                    file_path = os.path.join(root, file)
+                    if gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate, forceLanguage):
+                        summary["queued"] += 1
         # if the path specified was actually a single file and not a folder, process it
         if os.path.isfile(path):
             summary["files_found"] += 1
