@@ -32,6 +32,15 @@ for _mod in _MOCKED_MODULES:
     if _mod not in sys.modules:
         sys.modules[_mod] = MagicMock()
 
+# subgen catches ffmpeg.Error, which must be a real exception class even when ffmpeg is stubbed
+if isinstance(sys.modules["ffmpeg"], MagicMock):
+    class _FfmpegError(Exception):
+        def __init__(self, cmd="ffprobe", stdout=b"", stderr=b""):
+            super().__init__(f"{cmd} error")
+            self.stdout, self.stderr = stdout, stderr
+
+    sys.modules["ffmpeg"].Error = _FfmpegError
+
 # Give the version mock a usable string so /status doesn't blow up
 sys.modules["faster_whisper"].__version__ = "1.0.0"
 
