@@ -1,5 +1,6 @@
 """Integration tests for the probe cache using real media generated with ffmpeg and a real sqlite file."""
 import importlib
+import importlib.machinery
 import logging
 import os
 import shutil
@@ -249,6 +250,10 @@ sys.exit(3 if Flag.hit else 0)
 
 def test_concurrent_cold_start_on_one_db(env, tmp_path):
     import sqlite3
+    # The children do a real `import subgen`, which needs runtime deps that conftest stubs here.
+    for dep in ("numpy", "watchdog"):
+        if importlib.machinery.PathFinder.find_spec(dep) is None:  # looks past conftest's stubs
+            pytest.skip(f"{dep} not installed; child processes cannot import subgen")
     root = Path(subgen.__file__).resolve().parent
     paths = [_make(tmp_path / f"m{i}.mkv") for i in range(3)]
     db, start = tmp_path / "cache.db", tmp_path / "go"
