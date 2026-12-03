@@ -3198,8 +3198,13 @@ class _ProbeCache:
 _PROBE_CACHE_FILENAME = 'subgen_probe_cache.db'
 _MOUNTS_FILE = '/proc/self/mounts'
 # sqlite WAL needs working file locks and shared memory, which network filesystems don't reliably provide.
-_NETWORK_FS_TYPES = frozenset({'nfs', 'nfs4', 'cifs', 'smb3', 'smbfs', 'ncpfs', 'afs', 'ceph', '9p',
-                               'glusterfs', 'fuse.glusterfs', 'fuse.sshfs', 'fuse.rclone', 'fuse.s3fs'})
+# fuse.shfs is Unraid's /mnt/user layer, which has a long record of sqlite corruption; exclusive shares
+# and direct pool paths (/mnt/cache/...) bypass it and report the pool's own filesystem instead.
+_SQLITE_UNSAFE_FS_TYPES = frozenset({'nfs', 'nfs4', 'cifs', 'smb3', 'smbfs', 'ncpfs', 'afs', 'ceph', '9p',
+                                     'glusterfs', 'fuse.glusterfs', 'fuse.sshfs', 'fuse.rclone', 'fuse.s3fs',
+                                     'fuse.shfs'})
+_UNRAID_SHFS_HINT = (" On Unraid, make the appdata share exclusive to one pool or map the pool path "
+                     "(e.g. /mnt/cache/appdata) instead of /mnt/user.")
 
 
 def _mount_fs_type(path: str) -> Optional[str]:
@@ -3230,18 +3235,18 @@ def _resolve_probe_cache_path(setting: str, models_dir: str) -> str:
     setting = setting.strip()
     if setting.lower() == 'none':
         return ''
-    if setting:
-        fs_type = _mount_fs_type(os.path.dirname(os.path.abspath(setting)))
-        if fs_type in _NETWORK_FS_TYPES:
-            logging.warning(f"PROBE_CACHE_PATH {setting} is on a network filesystem ({fs_type}); "
-                            f"sqlite may fail or corrupt the cache there")
+    path = setting or os.path.join(models_dir, _PROBE_CACHE_FILENAME)
+    fs_type = _mount_fs_type(os.path.dirname(os.path.abspath(path)))
+    if fs_type not in _SQLITE_UNSAFE_FS_TYPES:
+        return path
+    hint = _UNRAID_SHFS_HINT if fs_type == 'fuse.shfs' else ''
+    if setting:  # an explicit path is the user's call
+        logging.warning(f"PROBE_CACHE_PATH {setting} is on a filesystem where sqlite is unreliable ({fs_type}); "
+                        f"the cache may fail or get corrupted there.{hint}")
         return setting
-    fs_type = _mount_fs_type(models_dir)
-    if fs_type in _NETWORK_FS_TYPES:
-        logging.info(f"MODEL_PATH is on a network filesystem ({fs_type}), so the probe cache stays in memory. "
-                     f"Set PROBE_CACHE_PATH to a file on local disk to keep it across restarts.")
-        return ''
-    return os.path.join(models_dir, _PROBE_CACHE_FILENAME)
+    logging.info(f"MODEL_PATH is on a filesystem where sqlite is unreliable ({fs_type}), so the probe cache "
+                 f"stays in memory. Set PROBE_CACHE_PATH to a file on local disk to keep it across restarts.{hint}")
+    return ''
 
 
 probe_cache = _ProbeCache()

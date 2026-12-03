@@ -302,18 +302,22 @@ def test_none_disables_the_store(tmp_path, setting):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_network_filesystem_default_falls_back_to_memory(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("fs_type", ["nfs4", "fuse.shfs"])
+def test_unsafe_filesystem_default_falls_back_to_memory(tmp_path, monkeypatch, caplog, fs_type):
     models = tmp_path / "models"
     models.mkdir()
-    _fake_mounts(monkeypatch, tmp_path, "/dev/sda1 / ext4 rw 0 0", f"srv:/export {models.resolve()} nfs4 rw 0 0")
+    _fake_mounts(monkeypatch, tmp_path, "/dev/sda1 / ext4 rw 0 0", f"srv:/export {models.resolve()} {fs_type} rw 0 0")
+    unraid_hint = fs_type == "fuse.shfs"
     with caplog.at_level(logging.INFO):
         assert subgen._resolve_probe_cache_path("", str(models)) == ""
-    assert any(r.levelno == logging.INFO and "nfs4" in r.message for r in caplog.records)
+    [info] = [r.message for r in caplog.records if r.levelno == logging.INFO]
+    assert fs_type in info and ("/mnt/cache/appdata" in info) == unraid_hint
     caplog.clear()
     explicit = str(models / "my.db")
     with caplog.at_level(logging.INFO):
         assert subgen._resolve_probe_cache_path(explicit, str(tmp_path)) == explicit
-    assert any(r.levelno == logging.WARNING and "nfs4" in r.message for r in caplog.records)
+    [warning] = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert fs_type in warning and ("/mnt/cache/appdata" in warning) == unraid_hint
 
 
 @pytest.mark.parametrize("path, expected", [
