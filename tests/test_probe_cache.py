@@ -173,6 +173,40 @@ def test_ignore_forced_toggle_applies_without_clearing(env, tmp_path, monkeypatc
     assert env["probe"] == 1
 
 
+def test_waiters_retry_in_parallel_after_a_failed_probe(env, tmp_path):
+    import threading
+    path = _make(tmp_path / "m.mkv")
+    first_in, release = threading.Event(), threading.Event()
+    retries_together = threading.Barrier(2, timeout=5)  # breaks if the two retries run one after the other
+    calls, calls_lock = [], threading.Lock()
+
+    def probe(p, **kwargs):
+        with calls_lock:
+            calls.append(p)
+            first = len(calls) == 1
+        if first:  # held open until both callers are waiting on it, then fails
+            first_in.set()
+            release.wait(5)
+            raise OSError("transient read error")
+        retries_together.wait()
+        return real_ffmpeg.probe(p, **kwargs)
+
+    results = []
+    owner = threading.Thread(target=lambda: subgen.probe_cache.get_facts(path, probe))
+    owner.start()
+    first_in.wait(5)
+    waiters = [threading.Thread(target=lambda: results.append(subgen.probe_cache.get_facts(path, probe)))
+               for _ in range(2)]
+    for t in waiters:
+        t.start()
+    time.sleep(0.2)  # let both reach the wait; a late one claims the retry itself, same outcome
+    release.set()
+    for t in (owner, *waiters):
+        t.join(10)
+    assert len(calls) == 3
+    assert len(results) == 2 and all(r is not None for r in results)
+
+
 @pytest.mark.parametrize("cause", ["corrupt_file", "missing_ffprobe"])
 def test_probe_failure_is_logged_and_not_cached(env, tmp_path, caplog, monkeypatch, cause):
     if cause == "corrupt_file":
