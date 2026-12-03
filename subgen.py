@@ -3028,9 +3028,10 @@ class _ProbeCache:
     Only raw stream facts are cached (type, codec, channels, language/title tags, disposition flags),
     never skip decisions, so config changes (e.g. IGNORE_FORCED_SUBTITLES) apply immediately.
     Entries are keyed by the path as given plus st_size and st_mtime_ns; any mismatch re-probes.
-    Layer 1 is a bounded in-process LRU memo (always on). Layer 2 is an optional sqlite store,
-    enabled by passing a path to configure() (PROBE_CACHE_PATH). Any sqlite error logs one warning
-    and falls back to the memo for the rest of the process. Failed probes are never cached.
+    Layer 1 is a bounded in-process LRU memo (always on). Layer 2 is a sqlite store at the path given
+    to configure(), next to the models by default (PROBE_CACHE_PATH, see _resolve_probe_cache_path).
+    Any sqlite error logs one warning and falls back to the memo for the rest of the process.
+    Failed probes are never cached.
     """
     SCHEMA_VERSION = "1"
     MEMO_SIZE = 4096
@@ -3070,6 +3071,10 @@ class _ProbeCache:
             return None
         if self._db is None:
             try:
+                os.makedirs(os.path.dirname(os.path.abspath(self._db_path)), exist_ok=True)
+                # Owner-only, since it lists media paths and titles; SQLite gives -wal/-shm the same mode.
+                # O_CREAT without O_EXCL leaves a file another process just created alone.
+                os.close(os.open(self._db_path, os.O_RDWR | os.O_CREAT, 0o600))
                 db = sqlite3.connect(self._db_path, timeout=5, check_same_thread=False, isolation_level=None)
                 try:
                     db.execute("PRAGMA journal_mode=WAL")
@@ -3190,8 +3195,57 @@ class _ProbeCache:
             self._memo.popitem(last=False)
 
 
+_PROBE_CACHE_FILENAME = 'subgen_probe_cache.db'
+_MOUNTS_FILE = '/proc/self/mounts'
+# sqlite WAL needs working file locks and shared memory, which network filesystems don't reliably provide.
+_NETWORK_FS_TYPES = frozenset({'nfs', 'nfs4', 'cifs', 'smb3', 'smbfs', 'ncpfs', 'afs', 'ceph', '9p',
+                               'glusterfs', 'fuse.glusterfs', 'fuse.sshfs', 'fuse.rclone', 'fuse.s3fs'})
+
+
+def _mount_fs_type(path: str) -> Optional[str]:
+    """Filesystem type of the mount holding path, or None if /proc/self/mounts can't be read."""
+    path = os.path.realpath(path)
+    try:
+        # Bytes: mountpoints can hold any non-UTF-8 name, and os.fsdecode() matches how realpath() decodes them.
+        with open(_MOUNTS_FILE, 'rb') as f:
+            lines = f.read().split(b'\n')
+    except OSError:
+        return None
+    best_mountpoint, best_type = '', None
+    for line in lines:
+        fields = line.split(b' ')
+        if len(fields) < 3:
+            continue
+        # Mountpoints escape space, tab, newline and backslash as octal (e.g. \040).
+        mountpoint = os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m.group(1), 8)]), fields[1]))
+        prefix = mountpoint.rstrip('/') + '/'
+        # >= so a later line for the same mountpoint (an overmount) wins
+        if (path == mountpoint or path.startswith(prefix)) and len(mountpoint) >= len(best_mountpoint):
+            best_mountpoint, best_type = mountpoint, os.fsdecode(fields[2])
+    return best_type
+
+
+def _resolve_probe_cache_path(setting: str, models_dir: str) -> str:
+    """Map PROBE_CACHE_PATH to a path for probe_cache.configure(); '' means memory only."""
+    setting = setting.strip()
+    if setting.lower() == 'none':
+        return ''
+    if setting:
+        fs_type = _mount_fs_type(os.path.dirname(os.path.abspath(setting)))
+        if fs_type in _NETWORK_FS_TYPES:
+            logging.warning(f"PROBE_CACHE_PATH {setting} is on a network filesystem ({fs_type}); "
+                            f"sqlite may fail or corrupt the cache there")
+        return setting
+    fs_type = _mount_fs_type(models_dir)
+    if fs_type in _NETWORK_FS_TYPES:
+        logging.info(f"MODEL_PATH is on a network filesystem ({fs_type}), so the probe cache stays in memory. "
+                     f"Set PROBE_CACHE_PATH to a file on local disk to keep it across restarts.")
+        return ''
+    return os.path.join(models_dir, _PROBE_CACHE_FILENAME)
+
+
 probe_cache = _ProbeCache()
-probe_cache.configure(os.getenv('PROBE_CACHE_PATH', ''))
+probe_cache.configure(_resolve_probe_cache_path(os.getenv('PROBE_CACHE_PATH', ''), model_location))
 
 def get_audio_tracks(video_file):
     """
