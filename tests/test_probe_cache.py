@@ -274,3 +274,114 @@ def test_concurrent_cold_start_on_one_db(env, tmp_path):
     with closing(sqlite3.connect(db)) as conn:
         rows = conn.execute("SELECT path FROM probe").fetchall()
     assert sorted(r[0] for r in rows) == sorted(paths)
+
+
+def _fake_mounts(monkeypatch, tmp_path, *lines):
+    mounts = tmp_path / "mounts"
+    mounts.write_bytes(b"".join(os.fsencode(line) + b"\n" for line in lines))  # fsencode: non-UTF-8 names
+    monkeypatch.setattr(subgen, "_MOUNTS_FILE", str(mounts))
+
+
+def test_default_location_is_created_and_survives_restart(env, tmp_path, monkeypatch):
+    _fake_mounts(monkeypatch, tmp_path, "/dev/sda1 / ext4 rw 0 0")
+    models = tmp_path / "models" / "nested"
+    p = subgen._resolve_probe_cache_path("", str(models))
+    assert p == str(models / "subgen_probe_cache.db")
+    media = _make(tmp_path / "a.mkv", subs=("eng",))
+    subgen.probe_cache.configure(p)
+    first = _answers(media)
+    assert env["probe"] == 1 and Path(p).exists()
+    subgen.probe_cache.configure(p)  # restart
+    assert _answers(media) == first
+    assert env["probe"] == 1
+
+
+@pytest.mark.parametrize("setting", ["none", " NONE "])
+def test_none_disables_the_store(tmp_path, setting):
+    assert subgen._resolve_probe_cache_path(setting, str(tmp_path)) == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("fs_type", ["nfs4", "fuse.shfs"])
+def test_unsafe_filesystem_default_falls_back_to_memory(tmp_path, monkeypatch, caplog, fs_type):
+    models = tmp_path / "models"
+    models.mkdir()
+    _fake_mounts(monkeypatch, tmp_path, "/dev/sda1 / ext4 rw 0 0", f"srv:/export {models.resolve()} {fs_type} rw 0 0")
+    unraid_hint = fs_type == "fuse.shfs"
+    with caplog.at_level(logging.INFO):
+        assert subgen._resolve_probe_cache_path("", str(models)) == ""
+    [info] = [r.message for r in caplog.records if r.levelno == logging.INFO]
+    assert fs_type in info and ("/mnt/cache/appdata" in info) == unraid_hint
+    caplog.clear()
+    explicit = str(models / "my.db")
+    with caplog.at_level(logging.INFO):
+        assert subgen._resolve_probe_cache_path(explicit, str(tmp_path)) == explicit
+    [warning] = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert fs_type in warning and ("/mnt/cache/appdata" in warning) == unraid_hint
+
+
+@pytest.mark.parametrize("path, expected", [
+    ("/mnt/my media/x", "nfs"),
+    ("/srv/media/x", "nfs"),
+    ("/srv/other", "xfs"),
+    ("/srv/media2/x", "xfs"),
+    ("/srv/over", "nfs"),
+    ("/etc", "ext4"),
+    ("/mnt/bad\udcff/x", "btrfs"),
+    ("/mnt/car\rriage/x", "zfs"),
+])
+def test_mount_fs_type_parsing(tmp_path, monkeypatch, path, expected):
+    _fake_mounts(monkeypatch, tmp_path,
+                 "/dev/sda1 / ext4 rw 0 0",
+                 "/dev/sdb1 /srv xfs rw 0 0",
+                 "srv:/m /srv/media nfs rw 0 0",
+                 "srv:/s /mnt/my\\040media nfs rw 0 0",
+                 "junk",
+                 "/dev/sdb2 /srv/over ext4 rw 0 0",
+                 "srv:/o /srv/over nfs rw 0 0",
+                 "/dev/sdc1 /mnt/bad\udcff btrfs rw 0 0",  # a non-UTF-8 mountpoint byte
+                 "tank/c /mnt/car\rriage zfs rw 0 0")  # the kernel escapes \n but not \r
+    assert subgen._mount_fs_type(path) == expected
+
+
+def test_default_cache_files_are_owner_only(env, tmp_path):
+    old_umask = os.umask(0o022)
+    try:
+        db = tmp_path / "models" / "subgen_probe_cache.db"
+        subgen.probe_cache.configure(str(db))
+        assert subgen.probe_cache.get_facts(_make(tmp_path / "a.mkv"), real_ffmpeg.probe) is not None
+        for f in (db, Path(f"{db}-wal"), Path(f"{db}-shm")):
+            assert f.stat().st_mode & 0o777 == 0o600, f
+    finally:
+        os.umask(old_umask)
+        subgen.probe_cache.configure("")
+
+
+def test_mount_fs_type_without_mounts_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(subgen, "_MOUNTS_FILE", str(tmp_path / "missing"))
+    assert subgen._mount_fs_type(str(tmp_path)) is None
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/mounts"), reason="no /proc/self/mounts")
+def test_mount_fs_type_on_real_host(tmp_path):
+    assert subgen._mount_fs_type(str(tmp_path))
+
+
+@pytest.mark.parametrize("setting, expected", [
+    (None, "default"), ("", "default"), ("none", ""), ("explicit", "explicit")])
+def test_import_time_wiring(tmp_path, setting, expected):
+    for dep in ("numpy", "watchdog"):
+        if importlib.machinery.PathFinder.find_spec(dep) is None:
+            pytest.skip(f"{dep} not installed; child processes cannot import subgen")
+    root = Path(subgen.__file__).resolve().parent
+    models = tmp_path / "models"
+    expected = {"default": str(models / "subgen_probe_cache.db"),
+                "explicit": str(tmp_path / "explicit.db")}.get(expected, expected)
+    child_env = {**os.environ, "MONITOR": "False", "CONCURRENT_TRANSCRIPTIONS": "0", "TRANSCRIBE_FOLDERS": "",
+                 "MODEL_PATH": str(models)}
+    child_env.pop("PROBE_CACHE_PATH", None)
+    if setting is not None:
+        child_env["PROBE_CACHE_PATH"] = str(tmp_path / "explicit.db") if setting == "explicit" else setting
+    out = subprocess.run([sys.executable, "-c", "import subgen; print(subgen.probe_cache._db_path)"],
+                         cwd=root, env=child_env, capture_output=True, text=True, timeout=120, check=True).stdout
+    assert out.splitlines()[-1] == expected

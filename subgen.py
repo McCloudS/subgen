@@ -3028,9 +3028,10 @@ class _ProbeCache:
     Only raw stream facts are cached (type, codec, channels, language/title tags, disposition flags),
     never skip decisions, so config changes (e.g. IGNORE_FORCED_SUBTITLES) apply immediately.
     Entries are keyed by the path as given plus st_size and st_mtime_ns; any mismatch re-probes.
-    Layer 1 is a bounded in-process LRU memo (always on). Layer 2 is an optional sqlite store,
-    enabled by passing a path to configure() (PROBE_CACHE_PATH). Any sqlite error logs one warning
-    and falls back to the memo for the rest of the process. Failed probes are never cached.
+    Layer 1 is a bounded in-process LRU memo (always on). Layer 2 is a sqlite store at the path given
+    to configure(), next to the models by default (PROBE_CACHE_PATH, see _resolve_probe_cache_path).
+    Any sqlite error logs one warning and falls back to the memo for the rest of the process.
+    Failed probes are never cached.
     """
     SCHEMA_VERSION = "1"
     MEMO_SIZE = 4096
@@ -3070,6 +3071,10 @@ class _ProbeCache:
             return None
         if self._db is None:
             try:
+                os.makedirs(os.path.dirname(os.path.abspath(self._db_path)), exist_ok=True)
+                # Owner-only, since it lists media paths and titles; SQLite gives -wal/-shm the same mode.
+                # O_CREAT without O_EXCL leaves a file another process just created alone.
+                os.close(os.open(self._db_path, os.O_RDWR | os.O_CREAT, 0o600))
                 db = sqlite3.connect(self._db_path, timeout=5, check_same_thread=False, isolation_level=None)
                 try:
                     db.execute("PRAGMA journal_mode=WAL")
@@ -3190,8 +3195,62 @@ class _ProbeCache:
             self._memo.popitem(last=False)
 
 
+_PROBE_CACHE_FILENAME = 'subgen_probe_cache.db'
+_MOUNTS_FILE = '/proc/self/mounts'
+# sqlite WAL needs working file locks and shared memory, which network filesystems don't reliably provide.
+# fuse.shfs is Unraid's /mnt/user layer, which has a long record of sqlite corruption; exclusive shares
+# and direct pool paths (/mnt/cache/...) bypass it and report the pool's own filesystem instead.
+_SQLITE_UNSAFE_FS_TYPES = frozenset({'nfs', 'nfs4', 'cifs', 'smb3', 'smbfs', 'ncpfs', 'afs', 'ceph', '9p',
+                                     'glusterfs', 'fuse.glusterfs', 'fuse.sshfs', 'fuse.rclone', 'fuse.s3fs',
+                                     'fuse.shfs'})
+_UNRAID_SHFS_HINT = (" On Unraid, make the appdata share exclusive to one pool or map the pool path "
+                     "(e.g. /mnt/cache/appdata) instead of /mnt/user.")
+
+
+def _mount_fs_type(path: str) -> Optional[str]:
+    """Filesystem type of the mount holding path, or None if /proc/self/mounts can't be read."""
+    path = os.path.realpath(path)
+    try:
+        # Bytes: mountpoints can hold any non-UTF-8 name, and os.fsdecode() matches how realpath() decodes them.
+        with open(_MOUNTS_FILE, 'rb') as f:
+            lines = f.read().split(b'\n')
+    except OSError:
+        return None
+    best_mountpoint, best_type = '', None
+    for line in lines:
+        fields = line.split(b' ')
+        if len(fields) < 3:
+            continue
+        # Mountpoints escape space, tab, newline and backslash as octal (e.g. \040).
+        mountpoint = os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m.group(1), 8)]), fields[1]))
+        prefix = mountpoint.rstrip('/') + '/'
+        # >= so a later line for the same mountpoint (an overmount) wins
+        if (path == mountpoint or path.startswith(prefix)) and len(mountpoint) >= len(best_mountpoint):
+            best_mountpoint, best_type = mountpoint, os.fsdecode(fields[2])
+    return best_type
+
+
+def _resolve_probe_cache_path(setting: str, models_dir: str) -> str:
+    """Map PROBE_CACHE_PATH to a path for probe_cache.configure(); '' means memory only."""
+    setting = setting.strip()
+    if setting.lower() == 'none':
+        return ''
+    path = setting or os.path.join(models_dir, _PROBE_CACHE_FILENAME)
+    fs_type = _mount_fs_type(os.path.dirname(os.path.abspath(path)))
+    if fs_type not in _SQLITE_UNSAFE_FS_TYPES:
+        return path
+    hint = _UNRAID_SHFS_HINT if fs_type == 'fuse.shfs' else ''
+    if setting:  # an explicit path is the user's call
+        logging.warning(f"PROBE_CACHE_PATH {setting} is on a filesystem where sqlite is unreliable ({fs_type}); "
+                        f"the cache may fail or get corrupted there.{hint}")
+        return setting
+    logging.info(f"MODEL_PATH is on a filesystem where sqlite is unreliable ({fs_type}), so the probe cache "
+                 f"stays in memory. Set PROBE_CACHE_PATH to a file on local disk to keep it across restarts.{hint}")
+    return ''
+
+
 probe_cache = _ProbeCache()
-probe_cache.configure(os.getenv('PROBE_CACHE_PATH', ''))
+probe_cache.configure(_resolve_probe_cache_path(os.getenv('PROBE_CACHE_PATH', ''), model_location))
 
 def get_audio_tracks(video_file):
     """
