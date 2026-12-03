@@ -1,5 +1,6 @@
 # Test-only dependencies — does NOT include ML packages (stable-ts, faster-whisper, torch).
 # Those are mocked in tests/conftest.py so CI stays fast and GPU-free.
+# ffmpeg-python is real: test_probe_cache.py probes generated media (needs the ffmpeg binary).
 pytest>=7.4
 pytest-timeout>=2.1
 pytest-asyncio>=0.23
@@ -9,3 +10,4 @@ fastapi>=0.100
 uvicorn>=0.24
 requests>=2.31
 python-multipart>=0.0.6
+ffmpeg-python>=0.2

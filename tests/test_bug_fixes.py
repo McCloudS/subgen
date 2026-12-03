@@ -12,6 +12,7 @@ Bugs covered:
 import sys
 import os
 import json
+import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
@@ -33,39 +34,18 @@ from language_code import LanguageCode
 # Bug 1: get_subtitle_languages() unhandled exception
 # ---------------------------------------------------------------------------
 class TestGetSubtitleLanguagesException:
-    def test_returns_empty_list_on_av_error(self, monkeypatch):
+    def test_returns_empty_list_on_probe_error(self, tmp_path, monkeypatch):
         """
-        If av.open() raises (corrupt file, permissions, wrong format),
+        If the file cannot be probed (corrupt file, permissions, wrong format),
         get_subtitle_languages() must return [] instead of propagating.
         """
-        import av as av_mock
-        av_mock.open.side_effect = Exception("corrupt file")
+        corrupt = tmp_path / "corrupt.mkv"
+        corrupt.write_bytes(b"not media")
+        # Replace the whole module: patching an attribute of the conftest MagicMock leaves it deleted for later tests
+        monkeypatch.setattr(subgen, "ffmpeg", types.SimpleNamespace(probe=MagicMock(side_effect=Exception("corrupt file"))))
+        subgen.probe_cache.configure("")
 
-        result = get_subtitle_languages("/fake/corrupt.mkv")
-        assert result == [], (
-            "get_subtitle_languages() should return [] on exception, not propagate"
-        )
-
-    def test_still_returns_languages_on_success(self, monkeypatch):
-        """Happy path: still returns languages when av.open works."""
-        stream = MagicMock()
-        stream.metadata = {"language": "eng"}
-        # Make stream.disposition & <anything> return 0 (falsy) so the forced-subtitle
-        # check does not skip this stream. av is fully mocked so we can't use the real
-        # Disposition type — configure __and__ directly instead.
-        stream.disposition = MagicMock()
-        stream.disposition.__and__ = MagicMock(return_value=0)
-        container = MagicMock()
-        container.__enter__ = MagicMock(return_value=container)
-        container.__exit__ = MagicMock(return_value=False)
-        container.streams.subtitles = [stream]
-
-        import av as av_mock
-        av_mock.open.side_effect = None
-        av_mock.open.return_value = container
-
-        result = get_subtitle_languages("/fake/good.mkv")
-        assert LanguageCode.ENGLISH in result
+        assert get_subtitle_languages(str(corrupt)) == []
 
 
 # ---------------------------------------------------------------------------

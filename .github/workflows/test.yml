@@ -30,6 +30,10 @@ jobs:
           key: pip-${{ matrix.python-version }}-${{ hashFiles('requirements-test.txt') }}
           restore-keys: pip-${{ matrix.python-version }}-
 
+      - name: Install ffmpeg
+        # tests/test_probe_cache.py generates real media with ffmpeg/ffprobe.
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Install test dependencies
         # Note: heavy ML packages (stable-ts, faster-whisper, torch) are NOT installed.
         # They are mocked in tests/conftest.py so CI stays fast and GPU-free.

@@ -1,0 +1,136 @@
+"""Integration tests for the scan-time directory listing cache and probe prefetch (real files, real ffmpeg)."""
+import os
+import threading
+
+import pytest
+
+import subgen
+from language_code import LanguageCode
+
+from .test_probe_cache import _make, env  # noqa: F401  (env is a fixture)
+
+LANGS = (LanguageCode.ENGLISH, LanguageCode.FRENCH, LanguageCode.NONE)
+
+
+def _touch(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("1\n00:00:00,000 --> 00:00:00,500\nhi\n")
+
+
+def _tree(root):
+    """Names chosen to hit every branch: plain/forced/subgen subtitles, nested dirs, dir named like a subtitle."""
+    for name in ("alpha.en.srt", "beta.forced.en.srt", "gamma.subgen.fr.srt", "delta.srt", "alphabet.en.srt"):
+        _touch(root / name)
+    _touch(root / "sub1" / "alpha.fr.srt")
+    _touch(root / "sub1" / "beta.en.forced.srt")
+    _touch(root / "sub2" / "gamma.subgen.en.vtt")
+    _touch(root / "sub2" / "deep" / "alpha.en.srt")  # two levels down: never searched
+    (root / "empty").mkdir()
+    (root / "dir.srt").mkdir()  # a directory with a subtitle extension
+    _touch(root / "dir.srt" / "alpha.en.srt")
+    (root / "notes.txt").write_text("x")
+    for n in ("alpha", "beta", "gamma", "delta", "epsilon", "dir"):
+        (root / f"{n}.mkv").write_bytes(b"")
+    return root
+
+
+def _decisions(root, monkeypatch):
+    out = {}
+    for ignore_forced in (True, False):
+        monkeypatch.setattr(subgen, "ignore_forced_subtitles", ignore_forced)
+        for media in sorted(p for p in os.listdir(root) if p.endswith(".mkv")):
+            video = os.path.join(root, media)
+            for lang in LANGS:
+                for subgen_only in (True, False):
+                    for rec in (True, False):
+                        out[(ignore_forced, media, lang.name, subgen_only, rec)] = subgen.has_external_subtitle_in_language(
+                            video, lang, rec, subgen_only)
+    return out
+
+
+def test_external_subtitle_decisions_identical_with_cache(tmp_path, monkeypatch):
+    root = _tree(tmp_path / "lib")
+    stock = _decisions(str(root), monkeypatch)
+    with subgen._dir_cache_scan():
+        cached = _decisions(str(root), monkeypatch)
+        again = _decisions(str(root), monkeypatch)  # second pass is served from the cache
+    assert cached == stock == again
+    assert any(stock.values()) and not all(stock.values())
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="root can read any folder")
+def test_unreadable_dir_same_result_and_warning_per_call(tmp_path, monkeypatch, caplog):
+    root = _tree(tmp_path / "lib")
+    locked = root / "locked"
+    locked.mkdir()
+    (locked / "alpha.en.srt").write_text("x")
+    locked.chmod(0)
+    try:
+        video = str(root / "epsilon.mkv")
+        with caplog.at_level("WARNING"):
+            stock = [subgen.has_external_subtitle_in_language(video, LanguageCode.ENGLISH) for _ in range(2)]
+            stock_warnings = caplog.text.count("Could not list directory")
+            caplog.clear()
+            with subgen._dir_cache_scan():
+                cached = [subgen.has_external_subtitle_in_language(video, LanguageCode.ENGLISH) for _ in range(2)]
+            cached_warnings = caplog.text.count("Could not list directory")
+        assert cached == stock
+        assert stock_warnings == cached_warnings == 2
+    finally:
+        locked.chmod(0o755)
+
+
+class _RecordingQueue(subgen.DeduplicatedQueue):
+    """Records puts without queueing, so the live worker threads never pick anything up."""
+    def __init__(self):
+        super().__init__()
+        self.recorded = []
+
+    def put(self, item, block=True, timeout=None):
+        self.recorded.append(item["path"])
+        return True
+
+
+def _run_scan(root, workers, monkeypatch):
+    queue_ = _RecordingQueue()
+    monkeypatch.setattr(subgen, "task_queue", queue_)
+    monkeypatch.setattr(subgen, "monitor", False)
+    monkeypatch.setattr(subgen, "use_path_mapping", False)
+    monkeypatch.setenv("PROBE_WORKERS", str(workers))
+    subgen.probe_cache.configure("")
+    summary = subgen.transcribe_existing(str(root))
+    queued = sorted(queue_.recorded)
+    return summary, queued
+
+
+def test_prefetch_yields_same_queue_as_serial(env, tmp_path, monkeypatch):
+    root = tmp_path / "lib"
+    root.mkdir()
+    for i in range(6):
+        d = root / f"s{i}"
+        d.mkdir()
+        _make(d / f"ep{i}.mkv", audio=i != 3, subs=("eng",) if i % 2 else ())
+    _touch(root / "s0" / "ep0.en.srt")
+    (root / "s4" / ".subgen_skip").write_text("")  # skip marker, if SKIP_MARKER matches this name
+    monkeypatch.setattr(subgen, "SKIP_MARKER", ".subgen_skip")
+    s1, q1 = _run_scan(root, 1, monkeypatch)
+    probes_serial = env["probe"]
+    env["probe"] = 0
+    s4, q4 = _run_scan(root, 4, monkeypatch)
+    assert q4 == q1
+    assert {k: v for k, v in s4.items() if k != "folders"} == {k: v for k, v in s1.items() if k != "folders"}
+    assert q1  # something was queued
+    assert str(root / "s4" / "ep4.mkv") not in q1
+    assert str(root / "s3" / "ep3.mkv") not in q1  # no audio
+    assert env["probe"] >= probes_serial  # every media file probed at least once either way
+    assert not any(t.name.startswith("probe-prefetch") for t in threading.enumerate())
+
+
+def test_prefetch_disabled_values(env, tmp_path, monkeypatch):
+    root = tmp_path / "lib"
+    root.mkdir()
+    _make(root / "a.mkv")
+    for value in ("0", "junk"):
+        _, q = _run_scan(root, value, monkeypatch)
+        assert q == [str(root / "a.mkv")]
+    assert subgen._probe_workers() >= 0

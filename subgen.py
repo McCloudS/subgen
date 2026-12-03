@@ -55,6 +55,7 @@ import os
 import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -63,13 +64,14 @@ import time
 import wave
 import xml.etree.ElementTree as ET
 import zlib
-from contextlib import asynccontextmanager
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Event, Lock, Timer
-from typing import Union
+from typing import NamedTuple, Optional, Union
 
-import av
 import ffmpeg
 import numpy as np
 import requests
@@ -3018,6 +3020,179 @@ def choose_transcribe_language(file_path, forced_language, audio_tracks=None):
 
     return LanguageCode.NONE
     
+
+class _ProbeCache:
+    """
+    Probes each media file once with ffprobe and caches the stream facts the skip checks read.
+
+    Only raw stream facts are cached (type, codec, channels, language/title tags, disposition flags),
+    never skip decisions, so config changes (e.g. IGNORE_FORCED_SUBTITLES) apply immediately.
+    Entries are keyed by the path as given plus st_size and st_mtime_ns; any mismatch re-probes.
+    Layer 1 is a bounded in-process LRU memo (always on). Layer 2 is an optional sqlite store,
+    enabled by passing a path to configure() (PROBE_CACHE_PATH). Any sqlite error logs one warning
+    and falls back to the memo for the rest of the process. Failed probes are never cached.
+    """
+    SCHEMA_VERSION = "1"
+    MEMO_SIZE = 4096
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._memo = OrderedDict()
+        self._inflight = {}  # path -> Event set when the probe running in some thread finishes
+        self._db_path = ""
+        self._db = None
+        self._db_failed = False
+
+    def configure(self, db_path: str = "") -> None:
+        """Set the persistent store path ('' disables it) and reset in-process state."""
+        with self._lock:
+            self._close_db()
+            self._db_path, self._db_failed = db_path or "", False
+            self._memo.clear()
+
+    def _close_db(self) -> None:
+        if self._db is not None:
+            try:
+                self._db.close()
+            except Exception:
+                pass
+        self._db = None
+
+    def _disable_db(self, e: Exception) -> None:
+        if not self._db_failed:
+            logging.warning(f"Probe cache at {self._db_path} unavailable, continuing without persistence: {e}")
+        self._db_failed = True
+        self._close_db()
+
+    def _get_db(self):
+        """Lazily open the store. Caller holds self._lock. Returns None when disabled or broken."""
+        if not self._db_path or self._db_failed:
+            return None
+        if self._db is None:
+            try:
+                db = sqlite3.connect(self._db_path, timeout=5, check_same_thread=False, isolation_level=None)
+                try:
+                    db.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError:
+                    pass  # another process is converting the file right now; it ignores the busy timeout
+                # A lost write only means a re-probe, so skip the per-commit fsync (costly on ZFS/NFS).
+                db.execute("PRAGMA synchronous=NORMAL")
+                # IMMEDIATE makes concurrent cold starts queue on the busy timeout instead of racing.
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+                    row = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                    if row is None or row[0] != self.SCHEMA_VERSION:
+                        db.execute("DROP TABLE IF EXISTS probe")
+                        db.execute("CREATE TABLE probe (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, facts TEXT)")
+                        db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (self.SCHEMA_VERSION,))
+                    db.execute("COMMIT")
+                except Exception:
+                    db.execute("ROLLBACK")
+                    raise
+                self._db = db
+            except Exception as e:
+                self._disable_db(e)
+                return None
+        return self._db
+
+    @staticmethod
+    def _extract(probe_result: dict) -> dict:
+        """Reduce ffprobe output to the raw per-stream facts the skip helpers read."""
+        streams = []
+        for s in probe_result.get("streams", []):
+            tags = s.get("tags", {}) or {}
+            disp = s.get("disposition", {}) or {}
+            streams.append({
+                "index": s.get("index", 0),
+                "codec_type": s.get("codec_type"),
+                "codec_name": s.get("codec_name"),
+                "channels": s.get("channels", 0),
+                "tags": {k: tags[k] for k in ("language", "title") if k in tags},
+                "disposition": {k: disp[k] for k in ("default", "forced", "original", "comment") if k in disp},
+            })
+        return {"streams": streams}
+
+    def get_facts(self, path: str, probe):
+        """
+        Return {'streams': [...]} for path, probing with `probe(path)` (ffmpeg.probe) on a miss.
+        Returns None if the file cannot be stat'ed or probed.
+        """
+        try:
+            st = os.stat(path)
+            size, mtime_ns = st.st_size, st.st_mtime_ns
+        except OSError as e:
+            logging.warning(f"Could not stat {path}: {e}")
+            return None
+
+        with self._lock:
+            hit = self._memo.get(path)
+            if hit and hit[0] == size and hit[1] == mtime_ns:
+                self._memo.move_to_end(path)
+                return hit[2]
+            db = self._get_db()
+            if db is not None:
+                try:
+                    row = db.execute("SELECT size, mtime_ns, facts FROM probe WHERE path=?", (path,)).fetchone()
+                    if row and row[0] == size and row[1] == mtime_ns:
+                        facts = json.loads(row[2])
+                        self._remember(path, size, mtime_ns, facts)
+                        return facts
+                except Exception as e:
+                    self._disable_db(e)
+
+        # Several threads can ask for the same path (scan prefetch vs. the decision loop). Let one
+        # probe and the others wait for it, then re-check the cache; if it failed they probe themselves.
+        with self._lock:
+            waiting_on = self._inflight.get(path)
+            if waiting_on is None:
+                self._inflight[path] = done = threading.Event()
+        if waiting_on is not None:
+            waiting_on.wait()
+            with self._lock:
+                hit = self._memo.get(path)
+                if hit and hit[0] == size and hit[1] == mtime_ns:
+                    return hit[2]
+            done = None
+
+        try:
+            try:
+                facts = self._extract(probe(path))
+            except Exception as e:
+                stderr = getattr(e, "stderr", None)  # ffmpeg.Error carries ffprobe's stderr as bytes
+                if isinstance(stderr, bytes) and stderr.strip():
+                    cause = stderr.decode(errors="replace").strip().splitlines()[-1][-300:]
+                else:
+                    cause = f"{type(e).__name__}: {e}"
+                logging.warning(f"Probe failed for {path}, not caching: {cause}")
+                return None
+
+            with self._lock:
+                self._remember(path, size, mtime_ns, facts)
+                db = self._get_db()
+                if db is not None:
+                    try:
+                        db.execute("INSERT OR REPLACE INTO probe VALUES (?, ?, ?, ?)", (path, size, mtime_ns, json.dumps(facts)))
+                        db.commit()
+                    except Exception as e:
+                        self._disable_db(e)
+            return facts
+        finally:
+            if done is not None:
+                with self._lock:
+                    self._inflight.pop(path, None)
+                done.set()
+
+    def _remember(self, path, size, mtime_ns, facts) -> None:
+        self._memo[path] = (size, mtime_ns, facts)
+        self._memo.move_to_end(path)
+        while len(self._memo) > self.MEMO_SIZE:
+            self._memo.popitem(last=False)
+
+
+probe_cache = _ProbeCache()
+probe_cache.configure(os.getenv('PROBE_CACHE_PATH', ''))
+
 def get_audio_tracks(video_file):
     """
     Extracts information about the audio tracks in a file.
@@ -3037,15 +3212,17 @@ def get_audio_tracks(video_file):
     """
     try:
         # Probe the file to get audio stream metadata
-        probe = ffmpeg.probe(video_file, select_streams='a')
-        audio_streams = probe.get('streams',[])
+        facts = probe_cache.get_facts(video_file, ffmpeg.probe)
+        if facts is None:
+            return []
+        audio_streams = [s for s in facts['streams'] if s.get('codec_type') == 'audio']
         
         # Extract information for each audio track
         audio_tracks =[]
         for stream in audio_streams:
             audio_track = {
                 "index": int(stream.get("index", 0)),
-                "codec": stream.get("codec_name", "Unknown"),
+                "codec": stream.get("codec_name") or "Unknown",
                 "channels": int(stream.get("channels", 0)),
                 "language": LanguageCode.from_iso_639_2(stream.get("tags", {}).get("language", "Unknown")),
                 "title": stream.get("tags", {}).get("title", "None"),
@@ -3261,7 +3438,7 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
     
 def get_subtitle_languages(video_path):
     """
-    Extract language codes from each subtitle stream in the video file using pyav.
+    Extract language codes from each subtitle stream in the video file.
     Forced subtitle tracks are excluded when ignore_forced_subtitles is enabled,
     because a forced track only covers a small portion of dialogue and should not
     be treated as full subtitle coverage.
@@ -3270,20 +3447,18 @@ def get_subtitle_languages(video_path):
     """
     languages = []
 
-    try:
-        with av.open(video_path) as container:
-            for stream in container.streams.subtitles:
-                if ignore_forced_subtitles and bool(stream.disposition & av.stream.Disposition.forced):
-                    logging.debug(f"Skipping forced subtitle stream (language={stream.metadata.get('language', 'unknown')}) in {video_path}")
-                    continue
-                lang_code = stream.metadata.get('language')
-                if lang_code:
-                    languages.append(LanguageCode.from_iso_639_2(lang_code))
-                else:
-                    languages.append(LanguageCode.NONE)
-    except Exception as e:
-        logging.warning(f"Could not read subtitle streams from {video_path}: {e}")
+    facts = probe_cache.get_facts(video_path, ffmpeg.probe)
+    if facts is None:
+        return languages
 
+    for stream in facts['streams']:
+        if stream.get('codec_type') != 'subtitle':
+            continue
+        if ignore_forced_subtitles and stream['disposition'].get('forced', 0) == 1:
+            logging.debug(f"Skipping forced subtitle stream (language={stream['tags'].get('language', 'unknown')}) in {video_path}")
+            continue
+        lang_code = stream['tags'].get('language')
+        languages.append(LanguageCode.from_iso_639_2(lang_code) if lang_code else LanguageCode.NONE)
     return languages
 
 def get_audio_languages(video_path):
@@ -3330,28 +3505,89 @@ def has_internal_subtitle_in_language(video_file: str, target_language: Language
     Returns:
         True if a matching embedded subtitle stream is found, False otherwise.
     """
-    try:
-        with av.open(video_file) as container:
-            for stream in container.streams:
-                lang_tag = stream.metadata.get('language', '') if stream.metadata else ''
-                is_forced = bool(stream.disposition & av.stream.Disposition.forced)
-                logging.debug(
-                    f"has_internal_subtitle_in_language: stream #{stream.index} "
-                    f"type={stream.type!r} lang={lang_tag!r} forced={is_forced} "
-                    f"target={target_language}"
-                )
-                if stream.type == 'subtitle' and 'language' in stream.metadata:
-                    if ignore_forced_subtitles and is_forced:
-                        logging.debug(f"Skipping forced subtitle stream (language={lang_tag}) in {video_file}")
-                        continue
-                    stream_language = LanguageCode.from_string(lang_tag.lower())
-                    if stream_language == target_language:
-                        return True
-            return False
-
-    except Exception as e:
-        logging.error(f"An error occurred while checking the file with pyav: {type(e).__name__}: {e}")
+    facts = probe_cache.get_facts(video_file, ffmpeg.probe)
+    if facts is None:
         return False
+
+    for stream in facts['streams']:
+        is_forced = stream['disposition'].get('forced', 0) == 1
+        logging.debug(
+            f"has_internal_subtitle_in_language: stream #{stream['index']} "
+            f"type={stream['codec_type']!r} lang={stream['tags'].get('language', '')!r} forced={is_forced} "
+            f"target={target_language}"
+        )
+        if stream.get('codec_type') == 'subtitle' and 'language' in stream['tags']:
+            lang_tag = stream['tags']['language']
+            if ignore_forced_subtitles and is_forced:
+                logging.debug(f"Skipping forced subtitle stream (language={lang_tag}) in {video_file}")
+                continue
+            if LanguageCode.from_string(lang_tag.lower()) == target_language:
+                return True
+    return False
+
+_SUBTITLE_EXTENSIONS = ('.srt', '.vtt', '.sub', '.ass', '.ssa', '.idx', '.sbv', '.pgs', '.ttml', '.lrc')
+
+class _SubtitleDir(NamedTuple):
+    """What the external subtitle check needs from one directory listing."""
+    error: Optional[OSError]  # set when the directory could not be listed
+    files: list[str]          # names of subtitle-extension files
+    subdirs: list[str]        # names of subdirectories
+
+def _read_subtitle_dir(folder: str) -> _SubtitleDir:
+    """One os.scandir of `folder`, keeping only subtitle-extension files and subdirectories."""
+    try:
+        with os.scandir(folder) as it:
+            dir_entries = list(it)
+    except OSError as e:
+        return _SubtitleDir(e, [], [])
+    files, subdirs = [], []
+    for entry in dir_entries:
+        try:
+            # is_file()/is_dir() follow symlinks, like os.path.isfile/isdir.
+            if entry.name.endswith(_SUBTITLE_EXTENSIONS) and entry.is_file():
+                files.append(entry.name)
+            elif entry.is_dir():
+                subdirs.append(entry.name)
+        except OSError:
+            pass  # os.path.isfile/isdir report unreadable entries as False
+    return _SubtitleDir(None, files, subdirs)
+
+class _ScanDirCache:
+    """Directory listings shared by every subtitle check during one startup scan.
+
+    A scan checks each media file against its folder and that folder's subdirectories, so
+    uncached, a folder with N media files and M subdirectories takes N * (M + 1) listings.
+    """
+    def __init__(self):
+        self._listings = {}
+        self._subdirs_to_search = {}
+
+    def listing(self, folder: str) -> _SubtitleDir:
+        if folder not in self._listings:
+            self._listings[folder] = _read_subtitle_dir(folder)
+        return self._listings[folder]
+
+    def subdirs_to_search(self, folder: str) -> list:
+        """Subdirectories that hold subtitle files or could not be listed; the others can neither
+        match nor log a warning, so the search skips them."""
+        if folder not in self._subdirs_to_search:
+            self._subdirs_to_search[folder] = [
+                name for name in self.listing(folder).subdirs
+                if (child := self.listing(os.path.join(folder, name))).error is not None or child.files
+            ]
+        return self._subdirs_to_search[folder]
+
+# Thread-local, so webhook, watcher and worker threads never see a scan's cache and always list
+# directories afresh.
+_scan_dir_cache = threading.local()
+
+@contextmanager
+def _dir_cache_scan():
+    _scan_dir_cache.cache = _ScanDirCache()
+    try:
+        yield
+    finally:
+        _scan_dir_cache.cache = None
 
 def has_external_subtitle_in_language(video_file: str, target_language: LanguageCode, recursion: bool = True, only_match_subgen_subtitles: bool = False) -> bool:
     """Checks if the given folder has a subtitle file with the given language.
@@ -3363,59 +3599,56 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
     Returns:
         bool: True if a matching subtitle file is found, False otherwise.
     """
-    subtitle_extensions = {'.srt', '.vtt', '.sub', '.ass', '.ssa', '.idx', '.sbv', '.pgs', '.ttml', '.lrc'}
-
     video_folder = os.path.dirname(video_file)
     video_name = os.path.splitext(os.path.basename(video_file))[0]
 
-    try:
-        dir_entries = os.listdir(video_folder)
-    except OSError as e:
-        logging.warning(f"Could not list directory {video_folder}: {e}")
+    cache = getattr(_scan_dir_cache, "cache", None)
+    listing = cache.listing(video_folder) if cache is not None else _read_subtitle_dir(video_folder)
+    if listing.error is not None:
+        logging.warning(f"Could not list directory {video_folder}: {listing.error}")
         return False
-    for file_name in dir_entries:
-        file_path = os.path.join(video_folder, file_name)
 
-        # If it's a file and has a subtitle extension
-        if os.path.isfile(file_path) and file_path.endswith(tuple(subtitle_extensions)):
-            subtitle_name, ext = os.path.splitext(file_name)
+    for file_name in listing.files:
+        subtitle_name, ext = os.path.splitext(file_name)
 
-            # Ensure the subtitle name starts with the video name
-            if not subtitle_name.startswith(video_name):
-                continue
+        # Ensure the subtitle name starts with the video name
+        if not subtitle_name.startswith(video_name):
+            continue
 
-            # Extract parts after video filename
-            subtitle_parts = subtitle_name[len(video_name):].lstrip(".").split(".")
+        # Extract parts after video filename
+        subtitle_parts = subtitle_name[len(video_name):].lstrip(".").split(".")
 
-            # Forced subtitles only cover a small portion of dialogue, so (as with
-            # embedded forced tracks) they don't count as full coverage. Check the
-            # parts list rather than the raw name so both "Movie.en.forced.srt" and
-            # "Movie.forced.en.srt" match, and a title containing "forced" doesn't.
-            if ignore_forced_subtitles and any(part.lower() == "forced" for part in subtitle_parts):
-                logging.debug(f"Skipping forced subtitle file {file_name} for {video_file}")
-                continue
+        # Forced subtitles only cover a small portion of dialogue, so (as with
+        # embedded forced tracks) they don't count as full coverage. Check the
+        # parts list rather than the raw name so both "Movie.en.forced.srt" and
+        # "Movie.forced.en.srt" match, and a title containing "forced" doesn't.
+        if ignore_forced_subtitles and any(part.lower() == "forced" for part in subtitle_parts):
+            logging.debug(f"Skipping forced subtitle file {file_name} for {video_file}")
+            continue
 
-            # Check for "subgen"
-            has_subgen = "subgen" in subtitle_parts
+        # Check for "subgen"
+        has_subgen = "subgen" in subtitle_parts
 
-            # When audio language is unknown, decide based on whether this subtitle counts.
-            if target_language == LanguageCode.NONE:
-                if only_match_subgen_subtitles:
-                    if has_subgen:
-                        return True   # Subgen subtitle exists → counts as covered → skip
-                    continue          # Non-subgen subtitle → ignore, keep looking
-                return True           # Any subtitle found → skip
+        # When audio language is unknown, decide based on whether this subtitle counts.
+        if target_language == LanguageCode.NONE:
+            if only_match_subgen_subtitles:
+                if has_subgen:
+                    return True   # Subgen subtitle exists → counts as covered → skip
+                continue          # Non-subgen subtitle → ignore, keep looking
+            return True           # Any subtitle found → skip
 
-            # Check if the subtitle file matches the target language
-            if is_valid_subtitle_language(subtitle_parts, target_language):
-                if only_match_subgen_subtitles and not has_subgen:
-                    continue  # Ignore non-subgen subtitles if flag is set
-                logging.debug(f"Found matching subtitle: {file_name} for language {target_language.name} (subgen={has_subgen})")
-                return True
+        # Check if the subtitle file matches the target language
+        if is_valid_subtitle_language(subtitle_parts, target_language):
+            if only_match_subgen_subtitles and not has_subgen:
+                continue  # Ignore non-subgen subtitles if flag is set
+            logging.debug(f"Found matching subtitle: {file_name} for language {target_language.name} (subgen={has_subgen})")
+            return True
 
-        # Recursively search subfolders
-        elif os.path.isdir(file_path) and recursion:
-            if has_external_subtitle_in_language(os.path.join(file_path, os.path.basename(video_file)), target_language, False, only_match_subgen_subtitles):
+    # Search one level of subfolders, as for e.g. a "Subs" folder next to the video
+    if recursion:
+        subdirs = cache.subdirs_to_search(video_folder) if cache is not None else listing.subdirs
+        for name in subdirs:
+            if has_external_subtitle_in_language(os.path.join(video_folder, name, os.path.basename(video_file)), target_language, False, only_match_subgen_subtitles):
                 return True
 
     return False
@@ -3654,27 +3887,23 @@ def get_jellyfin_admin(users):
     raise Exception("Unable to find administrator user in Jellyfin")
 
 def has_audio(file_path):
-    try:
-        if not is_valid_path(file_path):
-            return False
+    if not is_valid_path(file_path):
+        return False
 
-        if not (has_video_extension(file_path) or has_audio_extension(file_path)):
-            return False
+    if not (has_video_extension(file_path) or has_audio_extension(file_path)):
+        return False
 
-        with av.open(file_path) as container:
-            # Check for an audio stream and ensure it has a valid codec
-            for stream in container.streams:
-                if stream.type == 'audio':
-                    # Check if the stream has a codec and if it is valid
-                    if stream.codec_context and stream.codec_context.name != 'none':
-                        return True
-                    else:
-                        logging.debug(f"Unsupported or missing codec for audio stream in {file_path}")
-            return False
-
-    except (av.FFmpegError, UnicodeDecodeError):
+    facts = probe_cache.get_facts(file_path, ffmpeg.probe)
+    if facts is None:
         logging.debug(f"Error processing file {file_path}")
         return False
+
+    for stream in facts['streams']:
+        if stream.get('codec_type') == 'audio':
+            if stream.get('codec_name') not in (None, 'none'):
+                return True
+            logging.debug(f"Unsupported or missing codec for audio stream in {file_path}")
+    return False
 
 def is_valid_path(file_path):
     # Check if the path is a file
@@ -3764,7 +3993,82 @@ class NewFileHandler(FileSystemEventHandler):
         self.handle_event(event)
 
 
+def _probe_workers() -> int:
+    """PROBE_WORKERS: threads that pre-warm the probe cache during a scan; <=1 disables prefetch."""
+    if hasattr(os, "process_cpu_count"):
+        usable = os.process_cpu_count()
+    elif hasattr(os, "sched_getaffinity"):
+        usable = len(os.sched_getaffinity(0))
+    else:
+        usable = os.cpu_count()
+    default = min(4, usable or 1)
+    value = os.getenv('PROBE_WORKERS')
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        logging.warning(f"Invalid PROBE_WORKERS={value!r}, using {default}")
+        return default
+
+# How many files the prefetching walk may run ahead of the decision loop, per worker. Keeps the
+# probed-but-unused entries far below probe_cache.MEMO_SIZE so they are not evicted before use.
+_PROBE_LOOKAHEAD_PER_WORKER = 8
+
+def _walk_unskipped(path, onerror):
+    """os.walk(path), skipping directories that contain SKIP_MARKER along with their subtree."""
+    for root, dirs, files in os.walk(path, onerror=onerror):
+        if SKIP_MARKER in files:
+            logging.info(f"Skipping (skip marker present): {root}")
+            dirs.clear()
+            continue
+        yield root, files
+
+def _walk_with_prefetch(path, onerror, workers):
+    """Yields (root, files) like _walk_unskipped and, with workers > 1, probes files ahead.
+
+    Probes for up to workers * _PROBE_LOOKAHEAD_PER_WORKER media files are submitted to a thread
+    pool before the consumer reaches them, so the cache is warm when the decision loop does. A
+    failed probe is simply not cached and the decision loop re-probes it.
+    """
+    walker = _walk_unskipped(path, onerror)
+    if workers <= 1:
+        yield from walker
+        return
+
+    window = workers * _PROBE_LOOKAHEAD_PER_WORKER
+    pending = deque()  # (root, files, probes submitted) for directories walked but not yet yielded
+    ahead = 0          # probes submitted for the directories in `pending`
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe-prefetch")
+    try:
+        while True:
+            # The len(pending) bound stops directories without media from being walked unboundedly.
+            while ahead < window and len(pending) < window:
+                item = next(walker, None)
+                if item is None:
+                    break
+                root, files = item
+                submitted = 0
+                for file in files:
+                    if has_video_extension(file) or has_audio_extension(file):
+                        pool.submit(probe_cache.get_facts, path_mapping(os.path.join(root, file)), ffmpeg.probe)
+                        submitted += 1
+                pending.append((root, files, submitted))
+                ahead += submitted
+            if not pending:
+                return
+            root, files, submitted = pending.popleft()
+            ahead -= submitted
+            yield root, files
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
 def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
+    # The directory listing cache is only valid for the duration of one scan.
+    with _dir_cache_scan():
+        return _transcribe_existing(transcribe_folders, forceLanguage)
+
+def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
     transcribe_folders = transcribe_folders.split("|")
     logging.info("Starting to search folders to see if we need to create subtitles.")
     logging.debug("The folders are:")
@@ -3777,6 +4081,7 @@ def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langua
         summary["errors"] += 1
         logging.warning(f"Cannot read {err.filename}: {err.strerror}. Check that PUID/PGID can read this folder.")
 
+    workers = _probe_workers()
     for path in transcribe_folders:
         logging.debug(path)
         found_before, queued_before = summary["files_found"], summary["queued"]
@@ -3785,16 +4090,13 @@ def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langua
             logging.warning(f"{path} does not exist inside the container. Check your volume mapping and the path you passed.")
             summary["folders"].append({"path": path, "files_found": 0, "queued": 0, "exists": False})
             continue
-        for root, dirs, files in os.walk(path, onerror=_walk_error):
-            if SKIP_MARKER in files:
-                logging.info(f"Skipping (skip marker present): {root}")
-                dirs.clear()
-                continue
-            for file in files:
-                summary["files_found"] += 1
-                file_path = os.path.join(root, file)
-                if gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate, forceLanguage):
-                    summary["queued"] += 1
+        with closing(_walk_with_prefetch(path, _walk_error, workers)) as walk:
+            for root, files in walk:
+                for file in files:
+                    summary["files_found"] += 1
+                    file_path = os.path.join(root, file)
+                    if gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate, forceLanguage):
+                        summary["queued"] += 1
         # if the path specified was actually a single file and not a folder, process it
         if os.path.isfile(path):
             summary["files_found"] += 1
