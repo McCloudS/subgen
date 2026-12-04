@@ -1,5 +1,9 @@
 numpy
 fastapi
+# opentelemetry-api<1.46: 1.46.0 made get_logger() arguments after the name keyword-only,
+# and FastAPI's request telemetry still passes them positionally, so every request
+# returns 500. Drop once FastAPI ships a fix.
+opentelemetry-api<1.46
 requests
 faster-whisper
 # av<19: PyAV 19 removed av.open(metadata_errors=...), which faster-whisper 1.2.1
