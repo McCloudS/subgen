@@ -1,7 +1,7 @@
 # Subgen
 
 [![Donate](https://img.shields.io/badge/Donate-PayPal-green.svg)](https://www.paypal.com/donate/?hosted_button_id=SU4QQP6LH5PF6)
-<img src="https://raw.githubusercontent.com/McCloudS/subgen/dev/icon.svg" width="200" alt="Subgen">
+<img src="icon.svg" width="200" alt="Subgen">
 
 > [!TIP]
 > **No GPU? No problem.** [mermeow](https://mermeow.com) is a hosted Bazarr Whisper provider built on Subgen. Paste one URL into Bazarr and get subtitles without running anything yourself. Free hours to try it, and it helps fund Subgen. [More below](#mermeow).
