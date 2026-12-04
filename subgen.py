@@ -1029,7 +1029,9 @@ def _drop_loop_segments(transcription: list) -> tuple:
 # of them, or when they are a phrase it typically invents. Music-only stretches are where Whisper
 # makes things up; Silero ignores most instrumental music.
 _SPEECH_PAD_SECS  = 0.3    # cue/speech overlap tolerance
-_NOSPEECH_MAX_P   = 0.60   # mean word confidence below this, with no speech, drops the cue
+_NOSPEECH_MAX_P   = 0.40   # mean word confidence below this, with no speech, drops the cue
+_STRETCHED_MAX_P  = 0.60   # ...or below this when the cue is slower than _STRETCHED_SECS_PER_WORD
+_STRETCHED_SECS_PER_WORD = 2.5   # nobody speaks this slowly; Whisper stretching a few words over music does
 _SUSPECT_MAX_P    = 0.50   # a suspect phrase is dropped below this confidence even over speech
 
 
@@ -1046,8 +1048,10 @@ def _drop_unsupported_cues(segments: list, speech: list) -> tuple:
         p = seg.get("p")
         no_speech = _speech_overlap(seg["start"], seg["end"], speech) <= 0
         suspect = _is_suspect(seg["text"])
-        if (no_speech and (suspect or (p is not None and p < _NOSPEECH_MAX_P))) or \
-           (suspect and p is not None and p < _SUSPECT_MAX_P):
+        words = max(1, len(seg["text"].split()))
+        stretched = (seg["end"] - seg["start"]) / words > _STRETCHED_SECS_PER_WORD
+        unsure = p is not None and (p < _NOSPEECH_MAX_P or (p < _STRETCHED_MAX_P and stretched))
+        if (no_speech and (suspect or unsure)) or (suspect and p is not None and p < _SUSPECT_MAX_P):
             logging.debug(f"Dropped unsupported cue at {seg['start']:.1f}s (p={p}, speech={not no_speech}): {seg['text']!r}")
             continue
         kept.append(seg)
