@@ -1,4 +1,5 @@
 """Integration tests for the scan-time directory listing cache and probe prefetch (real files, real ffmpeg)."""
+import logging
 import os
 import threading
 
@@ -134,3 +135,37 @@ def test_prefetch_disabled_values(env, tmp_path, monkeypatch):
         _, q = _run_scan(root, value, monkeypatch)
         assert q == [str(root / "a.mkv")]
     assert subgen._probe_workers() >= 0
+
+
+def test_prefetch_failure_is_retried_and_warned_once(env, tmp_path, monkeypatch, caplog):
+    root = tmp_path / "lib"
+    root.mkdir()
+    flaky = _make(root / "flaky.mkv")
+    (root / "corrupt.mkv").write_bytes(b"\x00garbage" * 64)
+    (root / "dangling.mkv").symlink_to(root / "gone.mkv")
+    real_get_facts = subgen.probe_cache.get_facts
+    prefetched = {str(root / n): threading.Event() for n in ("flaky.mkv", "corrupt.mkv", "dangling.mkv")}
+
+    def failing_once(path, **kwargs):
+        raise OSError("transient read error")
+
+    def get_facts(path, probe, speculative=False):
+        if speculative:  # the prefetch of flaky.mkv hits one transient error
+            try:
+                return real_get_facts(path, failing_once if path == flaky else probe, speculative=True)
+            finally:
+                prefetched[path].set()
+        prefetched[path].wait(10)  # make sure prefetch got there first
+        return real_get_facts(path, probe)
+
+    monkeypatch.setattr(subgen.probe_cache, "get_facts", get_facts)
+    with caplog.at_level(logging.WARNING):
+        _, queued = _run_scan(root, 4, monkeypatch)
+    assert all(e.is_set() for e in prefetched.values())
+    assert queued == [flaky]  # retried by the decision loop instead of trusting the prefetch failure
+    # One warning per bad file, from the decision loop; prefetch failures (including the dangling
+    # symlink it can't stat) stay at debug level.
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2, warnings
+    assert any(w.startswith("Probe failed") and "corrupt.mkv" in w for w in warnings)
+    assert any("dangling.mkv" in w and not w.startswith("Could not stat") for w in warnings)
