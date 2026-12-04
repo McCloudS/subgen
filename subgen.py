@@ -2203,10 +2203,13 @@ def whispercpp_threads() -> int:
     WHISPER_THREADS wins when set. Otherwise share the available cores between the
     CONCURRENT_TRANSCRIPTIONS jobs (min 4, max 16). On a 24-core CPU, one job on 16 threads
     ran 2.4x faster than on the old fixed 4; with a GPU the setting barely matters.
+    The floor of 4 never exceeds the cores there are: on a 1-core machine 4 threads made the
+    speech check (Silero) about 3x slower than 1 thread.
     """
     if _whisper_threads_env.isdigit():
         return int(_whisper_threads_env)
-    return max(4, min(16, _available_cpus() // max(1, concurrent_transcriptions)))
+    cpus = _available_cpus()
+    return max(min(4, cpus), min(16, cpus // max(1, concurrent_transcriptions)))
 
 
 def _whispercpp_base_cmd(model_path: str, audio_path: str, output_prefix: str) -> list:
