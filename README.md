@@ -3,6 +3,9 @@
 [![Donate](https://img.shields.io/badge/Donate-PayPal-green.svg)](https://www.paypal.com/donate/?hosted_button_id=SU4QQP6LH5PF6)
 <img src="https://raw.githubusercontent.com/McCloudS/subgen/main/icon.png" width="200">
 
+> [!TIP]
+> **No GPU? No problem.** [mermeow](https://mermeow.com) is a hosted Bazarr Whisper provider built on Subgen. Paste one URL into Bazarr and get subtitles without running anything yourself. Free hours to try it, and it helps fund Subgen. [More below](#mermeow).
+
 <details>
 <summary><strong>Updates:</strong></summary>
 
@@ -103,6 +106,19 @@ It is designed to integrate perfectly with **Bazarr** (as a Whisper Provider), o
 
 ## 🤔 Why?
 Some shows just won't have subtitles available, or embedded H265 subtitles might be wildly out of sync. This gap-fills everything else by generating highly accurate subtitles locally on your own hardware. 
+
+---
+
+<a id="mermeow"></a>
+## ☁️ No GPU? Try mermeow
+Don't have the hardware to run Whisper yourself, or don't want another container to keep running? [mermeow](https://mermeow.com) is a hosted Bazarr Whisper provider I run, built on Subgen's subtitle pipeline: the same line splitting, Netflix-style pacing and hallucination filtering you get here.
+
+* **Nothing to install:** paste your personal mermeow URL into Bazarr's Whisper provider and you're done.
+* **Fast:** Whisper large-v3-turbo runs in the cloud. An hour of audio is usually transcribed in about 20 seconds; most of the wait is Bazarr extracting and uploading the audio.
+* **Try it free:** sign in with GitHub for free hours, then add more with a monthly or one-time GitHub sponsorship.
+* **Supports Subgen:** it helps fund the time I put into this project.
+
+mermeow only works through Bazarr (no Plex, Jellyfin, Emby or Tautulli webhooks). Only the audio Bazarr sends is uploaded, and it's deleted when the job finishes. Subgen itself stays free and open source, and running it on your own hardware is still the main way to use it.
 
 ---
 
