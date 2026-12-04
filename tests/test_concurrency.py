@@ -13,8 +13,11 @@ import subgen
     (24, 1, 16),   # capped at 16
     (24, 2, 12),
     (24, 3, 8),
-    (8, 2, 4),     # never below 4
-    (2, 1, 4),
+    (8, 2, 4),     # never below 4...
+    (8, 4, 4),
+    (2, 1, 2),     # ...unless there are fewer cores than that
+    (1, 1, 1),
+    (3, 2, 3),
 ])
 def test_auto_threads_share_cores(monkeypatch, cpus, concurrent, expected):
     monkeypatch.setattr(subgen, "_whisper_threads_env", "")
