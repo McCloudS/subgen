@@ -106,6 +106,15 @@ class TestSpeechCheck:
     def test_suspect_phrase_over_speech_dropped_when_unsure(self):
         assert subgen._drop_unsupported_cues([self.cue(12, 13, "We'll be right back.", 0.3)], self.speech)[1] == 1
 
+    def test_unsure_quiet_line_without_speech_kept(self):
+        # whispering Silero misses: mid confidence at a normal pace stays
+        c = self.cue(25, 27, "I think I heard something.", 0.5)
+        assert subgen._drop_unsupported_cues([c], self.speech) == ([c], 0)
+
+    def test_stretched_unsure_cue_without_speech_dropped(self):
+        # two words spread over 9 s of music
+        assert subgen._drop_unsupported_cues([self.cue(25, 34, "I'm sorry.", 0.55)], self.speech)[1] == 1
+
     def test_low_confidence_cue_over_speech_kept(self):
         c = self.cue(15, 17, "Mumbled real line", 0.2)
         assert subgen._drop_unsupported_cues([c], self.speech) == ([c], 0)
