@@ -167,6 +167,7 @@ gap_split_secs = float(os.getenv('GAP_SPLIT_SECS', '0.4'))
 max_segment_secs = float(os.getenv('MAX_SEGMENT_SECS', '5.0'))
 vad_filter = convert_to_bool(os.getenv('VAD_FILTER', False))
 hallucination_filter = convert_to_bool(os.getenv('HALLUCINATION_FILTER', True))
+speech_check = convert_to_bool(os.getenv('SPEECH_CHECK', True))
 whisper_cpp_model = os.getenv('WHISPER_CPP_MODEL', '')
 whisper_cpp_repo = os.getenv('WHISPER_CPP_REPO', '')
 whisper_cli_path = os.getenv('WHISPER_CLI_PATH', 'whisper-cli')
@@ -2436,7 +2437,8 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
         removed, speech = {}, None
         if hallucination_filter:
             transcription, removed["loops"] = _drop_loop_segments(transcription)
-            speech = _vad_speech_segments(audio_path)
+            if speech_check:
+                speech = _vad_speech_segments(audio_path)
         words = _wcp_tokens_to_words(transcription)
 
         if words:
@@ -4195,6 +4197,8 @@ if __name__ == "__main__":
     if vad_filter and transcribe_backend == 'whispercpp' and not _WHISPERCPP_VAD_SUPPORTED:
         logging.warning("VAD_FILTER is ignored with whisper.cpp: its VAD breaks subtitle timing (all cues end up "
                         "near the start). It still applies to faster-whisper.")
+    if transcribe_backend == 'whispercpp' and hallucination_filter and not speech_check:
+        logging.info("SPEECH_CHECK=False: lines with no speech detected under them are kept (loop and credit filters still on)")
     for removed in ('CUSTOM_REGROUP', 'WORD_LEVEL_HIGHLIGHT'):
         if os.getenv(removed):
             logging.warning(f"{removed} is set but no longer has any effect: it was a stable-ts option, and stable-ts has been removed.")
