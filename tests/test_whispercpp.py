@@ -120,6 +120,40 @@ class TestTranscribeCommand:
         cmd = run.calls[0]
         assert cmd[cmd.index("-mc") + 1] == "0"
 
+    def _unsure_line_payload(self):
+        # one low-confidence line over audio with no detected speech
+        toks = [{"text": " Thank", "offsets": {"from": 1000, "to": 1400}, "p": 0.3},
+                {"text": " you", "offsets": {"from": 1400, "to": 1800}, "p": 0.3},
+                {"text": " all.", "offsets": {"from": 1800, "to": 2200}, "p": 0.3}]
+        return {"result": {"language": "en"},
+                "transcription": [{"offsets": {"from": 1000, "to": 2200}, "text": " Thank you all.", "tokens": toks}]}
+
+    def _run_with_speech_check(self, wcp, monkeypatch, enabled):
+        monkeypatch.setattr(subgen, "hallucination_filter", True)
+        monkeypatch.setattr(subgen, "speech_check", enabled)
+        calls = []
+        def vad(path):
+            calls.append(path)
+            return []  # Silero heard nothing
+        monkeypatch.setattr(subgen, "_vad_speech_segments", vad)
+        monkeypatch.setattr(subgen.subprocess, "run", _fake_run_writing(self._unsure_line_payload()))
+        loud = io.BytesIO()
+        with wave.open(loud, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+            w.writeframes((b"\x00\x40\x00\xc0") * 16000 * 2)
+        result = subgen._transcribe_whispercpp(loud.getvalue(), "transcribe", "en", "x.mkv")
+        return result, calls
+
+    def test_speech_check_drops_unsure_line_without_speech(self, wcp, monkeypatch):
+        result, calls = self._run_with_speech_check(wcp, monkeypatch, True)
+        assert calls
+        assert "Thank you all" not in " ".join(s["text"] for s in result.segments)
+
+    def test_speech_check_off_keeps_line_and_skips_silero(self, wcp, monkeypatch):
+        result, calls = self._run_with_speech_check(wcp, monkeypatch, False)
+        assert calls == []
+        assert "Thank you all" in " ".join(s["text"] for s in result.segments)
+
     def test_vad_ignored_while_unsupported(self, wcp, monkeypatch):
         # whisper.cpp --vad leaves token timestamps on the VAD-trimmed timeline; cues collapse to the start.
         monkeypatch.setattr(subgen, "vad_filter", True)
