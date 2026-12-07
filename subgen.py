@@ -1,4 +1,4 @@
-subgen_version = '2026.11.5'
+subgen_version = '2026.12.2'
 
 """
 ENVIRONMENT VARIABLES DOCUMENTATION
@@ -2035,7 +2035,7 @@ def extract_audio_segment_to_memory(input_file, start_time, duration):
         out, _ = (
             ffmpeg
             .input(input_stream, ss=start_time, t=duration) # Set start time and duration
-            .output('pipe:1', format='wav', acodec='pcm_s16le', ar=16000) # Output to pipe as WAV
+            .output('pipe:1', format='wav', acodec='pcm_s16le', ac=1, ar=16000)  # mono: faster-whisper reads raw samples
             .run(capture_stdout=True, capture_stderr=True, **input_kwargs)
         )
 
