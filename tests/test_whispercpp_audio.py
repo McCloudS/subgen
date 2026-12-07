@@ -135,7 +135,9 @@ def test_path_detection_clip_is_downmixed_to_mono(monkeypatch):
         def output(self, *a, **kwargs):
             return FakeStream(kwargs)
 
-    monkeypatch.setattr(subgen.ffmpeg, "input", lambda src, **k: FakeInput())
+    # raising=False: with ffmpeg stubbed by a MagicMock, the previous test's undo deletes .input, and a Mock
+    # remembers deleted attributes
+    monkeypatch.setattr(subgen.ffmpeg, "input", lambda src, **k: FakeInput(), raising=False)
     monkeypatch.setattr(subgen, "_media_duration", lambda p: 3600.0)
     subgen.extract_audio_segment_to_memory("/media/show.mkv", 0, 30)
     assert seen.get("ac") == 1 and seen.get("ar") == 16000
