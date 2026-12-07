@@ -4104,10 +4104,16 @@ def stop_watching():
         observer = _observer
         try:
             if observer is not None:
-                observer.stop()
-                observer.join(timeout=5)
+                # observer.stop() takes the lock that a running callback holds, so stop it from a
+                # helper thread: a slow callback must not hold up shutdown. The watcher's threads
+                # are daemons and end with the process.
+                stopper = threading.Thread(target=observer.stop, daemon=True, name="watcher-stop")
+                stopper.start()
+                stopper.join(timeout=1)
+                if not stopper.is_alive():
+                    observer.join(timeout=1)
                 if observer.is_alive():
-                    logging.warning("File watcher observer is still running after shutdown timeout")
+                    logging.debug("File watcher is still finishing a file check; it stops when the process exits")
         except Exception:
             logging.exception("Failed to stop file watcher observer")
         finally:
