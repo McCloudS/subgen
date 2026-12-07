@@ -64,6 +64,8 @@ def watcher(monkeypatch):
     monkeypatch.setattr(subgen, "Observer", real_polling.PollingObserver)
     monkeypatch.setattr(subgen, "NewFileHandler", _Handler)
     monkeypatch.setattr(subgen, "WATCH_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(subgen, "WATCH_CREATED_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(subgen, "WATCH_STABILITY_WAIT_SECONDS", 0.01)
     monkeypatch.setattr(subgen, "monitor", True)
     monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda *args, **kwargs: False)
     yield
@@ -215,3 +217,60 @@ def test_stop_watching_does_not_wait_for_slow_first_snapshot(watcher, monkeypatc
     assert not nested.is_alive()
     assert errors == []
     _wait_for(lambda: not observer.is_alive(), timeout=5)
+
+
+def test_ignored_files_and_directories_are_not_admitted(watcher, monkeypatch, tmp_path):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(subgen.WATCH_POLL_SECONDS * 2)
+
+    (tmp_path / "captions.srt").write_text("subtitle")
+    (tmp_path / "metadata.nfo").write_text("metadata")
+    (tmp_path / "new-season").mkdir()
+    time.sleep(0.2)
+
+    assert not admitted
+
+
+def test_rsync_style_move_admits_mapped_destination_once(watcher, monkeypatch, tmp_path):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    source = tmp_path / ".ep.mkv.Xy12"
+    source.write_bytes(b"media")
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(subgen.WATCH_POLL_SECONDS * 2)
+
+    destination = tmp_path / "ep.mkv"
+    source.rename(destination)
+
+    _wait_for(lambda: admitted, timeout=3)
+    time.sleep(0.2)
+    assert admitted == [subgen.path_mapping(str(destination))]
+
+
+def test_media_file_under_skip_marker_is_not_admitted(watcher, monkeypatch, tmp_path):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    skipped = tmp_path / "skipped"
+    skipped.mkdir()
+    (skipped / subgen.SKIP_MARKER).touch()
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(subgen.WATCH_POLL_SECONDS * 2)
+
+    (skipped / "episode.mkv").write_bytes(b"media")
+    time.sleep(0.2)
+    assert not admitted
+
+
+def test_normal_new_media_file_is_admitted(watcher, monkeypatch, tmp_path):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(subgen.WATCH_POLL_SECONDS * 2)
+
+    media = tmp_path / "episode.mkv"
+    media.write_bytes(b"media")
+
+    _wait_for(lambda: admitted, timeout=3)
+    assert subgen.path_mapping(str(media)) in admitted
