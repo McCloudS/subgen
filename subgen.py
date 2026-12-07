@@ -288,7 +288,10 @@ async def lifespan(app: FastAPI):
             else:
                 transcribe_existing(transcribe_folders)
     threading.Thread(target=startup_jobs, daemon=True).start()
-    yield
+    try:
+        yield
+    finally:
+        stop_watching()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -4066,6 +4069,52 @@ class NewFileHandler(FileSystemEventHandler):
         self.handle_event(event)
 
 
+_observer = None
+_watched_roots = set()
+_watcher_lock = threading.Lock()
+_watcher_stopped = False
+WATCH_POLL_SECONDS = 1.0
+
+
+def _watch_folders(paths):
+    global _observer
+    with _watcher_lock:
+        if _watcher_stopped:
+            return
+        start_observer = _observer is None
+        for path in paths:
+            if not os.path.isdir(path):
+                continue
+            path = os.path.abspath(path)
+            if any(path == root or path.startswith(root.rstrip(os.sep) + os.sep) for root in _watched_roots):
+                continue
+            if _observer is None:
+                _observer = Observer(timeout=WATCH_POLL_SECONDS)
+            _observer.schedule(NewFileHandler(), path, recursive=True)
+            _watched_roots.add(path)
+            logging.info(f"Watching for new files in {path}")
+        if start_observer and _observer is not None:
+            _observer.start()
+
+
+def stop_watching():
+    global _observer, _watcher_stopped
+    with _watcher_lock:
+        _watcher_stopped = True
+        observer = _observer
+        try:
+            if observer is not None:
+                observer.stop()
+                observer.join(timeout=5)
+                if observer.is_alive():
+                    logging.warning("File watcher observer is still running after shutdown timeout")
+        except Exception:
+            logging.exception("Failed to stop file watcher observer")
+        finally:
+            _observer = None
+            _watched_roots.clear()
+
+
 def _probe_workers() -> int:
     """PROBE_WORKERS: threads that pre-warm the probe cache during a scan; <=1 disables prefetch."""
     if hasattr(os, "process_cpu_count"):
@@ -4185,12 +4234,7 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
                      f"(the rest had no audio, aren't media files, were already queued, or matched a skip rule).")
     # Set up the observer to watch for new files
     if monitor:
-        observer = Observer()
-        for path in transcribe_folders:
-            if os.path.isdir(path):
-                handler = NewFileHandler()
-                observer.schedule(handler, path, recursive=True)
-        observer.start()
+        _watch_folders(transcribe_folders)
         logging.info("Finished searching and queueing files for transcription. Now watching for new files.")
     return summary
 
