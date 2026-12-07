@@ -4009,29 +4009,6 @@ def path_mapping(fullpath):
         return fullpath.replace(path_mapping_from, path_mapping_to)
     return fullpath
 
-WATCH_STABILITY_WAIT_SECONDS = 2
-WATCH_CREATED_GRACE_SECONDS = 5
-
-
-def is_file_stable(file_path, wait_time=WATCH_STABILITY_WAIT_SECONDS, check_intervals=3):
-    """Returns True if the file size is stable for a given number of checks."""
-    if not os.path.exists(file_path):
-        return False
-
-    previous_size = -1
-    for _ in range(check_intervals):
-        try:
-            current_size = os.path.getsize(file_path)
-        except OSError:
-            return False  # File might still be inaccessible
-
-        if current_size == previous_size:
-            return True  # File is stable
-        previous_size = current_size
-        time.sleep(wait_time)
-
-    return False  # File is still changing
-
 SKIP_MARKER = ".subgen_skip"
 
 
@@ -4058,23 +4035,33 @@ class NewFileHandler(FileSystemEventHandler):
         if gen_subtitles_queue(mapped_path, transcribe_or_translate):
             logging.info(f"File: {mapped_path} was added")
 
-    def handle_event(self, event, file_path, created=False):
-        """Wait for a wanted media file to stabilize before processing."""
+    def handle_event(self, event, file_path):
+        """Record a wanted media path for the settle worker."""
         if event.is_directory or not (has_video_extension(file_path) or has_audio_extension(file_path)):
             return
-        if created:
-            time.sleep(WATCH_CREATED_GRACE_SECONDS)
-        if is_file_stable(file_path, wait_time=WATCH_STABILITY_WAIT_SECONDS):
-            self.create_subtitle(file_path)
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            with _settling_lock:
+                _settling.pop(file_path, None)
+            return
+        with _settling_lock:
+            _settling[file_path] = (time.monotonic(), size)
 
     def on_created(self, event):
-        self.handle_event(event, event.src_path, created=True)
+        self.handle_event(event, event.src_path)
 
     def on_modified(self, event):
         self.handle_event(event, event.src_path)
 
     def on_moved(self, event):
-        self.handle_event(event, event.dest_path, created=True)
+        with _settling_lock:
+            _settling.pop(event.src_path, None)
+        self.handle_event(event, event.dest_path)
+
+    def on_deleted(self, event):
+        with _settling_lock:
+            _settling.pop(event.src_path, None)
 
 
 _observer = None
@@ -4083,6 +4070,43 @@ _watcher_lock = threading.Lock()
 _watcher_start_lock = threading.Lock()
 _watcher_stopped = False
 WATCH_POLL_SECONDS = 1.0
+WATCH_SETTLE_SECONDS = 5
+WATCH_TICK_SECONDS = 1
+_settling = {}
+_settling_lock = threading.Lock()
+_settle_stop = threading.Event()
+_settle_worker = None
+
+
+def _settle_files(stop_event):
+    while not stop_event.wait(WATCH_TICK_SECONDS):
+        now = time.monotonic()
+        with _settling_lock:
+            pending = tuple(_settling.items())
+        for file_path, (last_event, size_at_event) in pending:
+            if stop_event.is_set():
+                return
+            if now - last_event < WATCH_SETTLE_SECONDS:
+                continue
+            try:
+                try:
+                    size = os.path.getsize(file_path)
+                except OSError:
+                    size = None
+                with _settling_lock:
+                    current = _settling.get(file_path)
+                    if current is None or current[0] != last_event:
+                        continue
+                    if size is None:
+                        _settling.pop(file_path, None)
+                        continue
+                    if size != size_at_event:
+                        _settling[file_path] = (time.monotonic(), size)
+                        continue
+                    _settling.pop(file_path)
+                NewFileHandler().create_subtitle(file_path)
+            except Exception:
+                logging.exception(f"Failed to process settled file {file_path}")
 
 
 def _stop_observer_nonblocking(observer):
@@ -4106,7 +4130,7 @@ def _stop_observer_nonblocking(observer):
 
 def _watch_folders(paths):
     """Start the process-wide observer and add any new folder roots."""
-    global _observer
+    global _observer, _settle_worker
     # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
     # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
     # _watcher_lock is only held for the bookkeeping so stop_watching() never waits on a snapshot.
@@ -4127,6 +4151,12 @@ def _watch_folders(paths):
                     observer = _observer = Observer(timeout=WATCH_POLL_SECONDS)
                 _watched_roots.add(path)
                 new_roots.append(path)
+            if created and observer is not None:
+                _settle_stop.clear()
+                _settle_worker = threading.Thread(
+                    target=_settle_files, args=(_settle_stop,), daemon=True, name="watcher-settle"
+                )
+                _settle_worker.start()
         if observer is None:
             return
         try:
@@ -4144,15 +4174,26 @@ def _watch_folders(paths):
 
 def stop_watching():
     """Stop the process-wide observer and prevent it from restarting."""
-    global _observer, _watcher_stopped
+    global _observer, _watcher_stopped, _settle_worker
     with _watcher_lock:
         _watcher_stopped = True
         observer = _observer
+        worker = _settle_worker
         try:
+            _settle_stop.set()
             if observer is not None:
                 _stop_observer_nonblocking(observer)
+            if worker is not None:
+                worker.join(timeout=1)
+                if worker.is_alive():
+                    logging.debug("File watcher settle worker is still stopping; it exits with the process")
+        except Exception:
+            logging.exception("Failed to stop file watcher settle worker")
         finally:
             _observer = None
+            _settle_worker = None
+            with _settling_lock:
+                _settling.clear()
             _watched_roots.clear()
 
 

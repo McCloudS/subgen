@@ -11,6 +11,11 @@ import time
 import pytest
 
 
+TEST_SETTLE_SECONDS = 0.4
+TEST_TICK_SECONDS = 0.05
+TEST_POLL_SECONDS = 0.05
+
+
 def _import_real(name):
     """Import a real package that conftest replaces with MagicMock."""
     family = [key for key in sys.modules if key == name or key.startswith(name + ".")]
@@ -63,9 +68,9 @@ def watcher(monkeypatch):
     subgen._watcher_stopped = False
     monkeypatch.setattr(subgen, "Observer", real_polling.PollingObserver)
     monkeypatch.setattr(subgen, "NewFileHandler", _Handler)
-    monkeypatch.setattr(subgen, "WATCH_POLL_SECONDS", 0.05)
-    monkeypatch.setattr(subgen, "WATCH_CREATED_GRACE_SECONDS", 0.05)
-    monkeypatch.setattr(subgen, "WATCH_STABILITY_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(subgen, "WATCH_POLL_SECONDS", TEST_POLL_SECONDS)
+    monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", TEST_SETTLE_SECONDS)
+    monkeypatch.setattr(subgen, "WATCH_TICK_SECONDS", TEST_TICK_SECONDS)
     monkeypatch.setattr(subgen, "monitor", True)
     monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda *args, **kwargs: False)
     yield
@@ -117,12 +122,17 @@ def test_distinct_folder_uses_same_observer(watcher, tmp_path):
 def test_stop_watching_stops_threads_and_prevents_restart(watcher, tmp_path):
     subgen._watch_folders((str(tmp_path),))
     observer = subgen._observer
+    worker = subgen._settle_worker
     emitters = tuple(observer.emitters)
+    media = tmp_path / "pending.mkv"
+    media.write_bytes(b"pending")
+    _wait_for(lambda: str(media) in subgen._settling)
 
     subgen.stop_watching()
     subgen._watch_folders((str(tmp_path),))
 
     assert not observer.is_alive()
+    assert not worker.is_alive()
     assert all(not emitter.is_alive() for emitter in emitters)
     assert subgen._observer is None
     assert not subgen._watched_roots
@@ -259,7 +269,7 @@ def test_media_file_under_skip_marker_is_not_admitted(watcher, monkeypatch, tmp_
     time.sleep(subgen.WATCH_POLL_SECONDS * 2)
 
     (skipped / "episode.mkv").write_bytes(b"media")
-    time.sleep(0.2)
+    time.sleep(TEST_SETTLE_SECONDS + TEST_TICK_SECONDS * 2)
     assert not admitted
 
 
@@ -274,3 +284,96 @@ def test_normal_new_media_file_is_admitted(watcher, monkeypatch, tmp_path):
 
     _wait_for(lambda: admitted, timeout=3)
     assert subgen.path_mapping(str(media)) in admitted
+
+
+def test_concurrent_growing_files_settle_once_and_callbacks_return_quickly(
+    watcher, monkeypatch, tmp_path
+):
+    admitted = []
+    callback_durations = []
+    monkeypatch.setattr(
+        subgen,
+        "gen_subtitles_queue",
+        lambda path, *args: admitted.append((path, (tmp_path / path).stat().st_size)) or True,
+    )
+
+    class _TimedHandler(_Handler):
+        def _measure(self, callback, event):
+            started = time.monotonic()
+            try:
+                callback(event)
+            finally:
+                callback_durations.append(time.monotonic() - started)
+
+        def on_created(self, event):
+            self._measure(super().on_created, event)
+
+        def on_modified(self, event):
+            self._measure(super().on_modified, event)
+
+        def on_moved(self, event):
+            self._measure(super().on_moved, event)
+
+    monkeypatch.setattr(subgen, "NewFileHandler", _TimedHandler)
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    files = [tmp_path / f"episode-{index}.mkv" for index in range(3)]
+    final_sizes = {}
+
+    def grow(path):
+        with path.open("wb") as output:
+            for _ in range(12):
+                output.write(b"x" * 4096)
+                output.flush()
+                time.sleep(0.06)
+        final_sizes[str(path)] = path.stat().st_size
+
+    writers = [threading.Thread(target=grow, args=(path,)) for path in files]
+    for writer in writers:
+        writer.start()
+    for writer in writers:
+        writer.join()
+
+    _wait_for(lambda: len(admitted) == len(files), timeout=4)
+    time.sleep(TEST_SETTLE_SECONDS + TEST_TICK_SECONDS * 2)
+    assert sorted(admitted) == sorted((str(path), final_sizes[str(path)]) for path in files)
+    assert callback_durations and max(callback_durations) < 0.2
+
+
+def test_deleted_file_is_removed_while_settling(watcher, monkeypatch, tmp_path):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    media = tmp_path / "deleted.mkv"
+    media.write_bytes(b"media")
+    _wait_for(lambda: str(media) in subgen._settling)
+    media.unlink()
+    _wait_for(lambda: str(media) not in subgen._settling)
+    time.sleep(TEST_SETTLE_SECONDS + TEST_TICK_SECONDS * 2)
+    assert not admitted
+
+
+def test_stop_watching_with_pending_file_stops_worker_and_drops_it(watcher, monkeypatch, tmp_path):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    # A long settle time keeps the file pending while we shut down.
+    monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", 30)
+    subgen._watch_folders((str(tmp_path),))
+    observer, worker = subgen._observer, subgen._settle_worker
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    media = tmp_path / "pending.mkv"
+    media.write_bytes(b"media")
+    _wait_for(lambda: str(media) in subgen._settling)
+
+    started = time.monotonic()
+    subgen.stop_watching()
+
+    assert time.monotonic() - started < 2
+    assert not observer.is_alive()
+    assert not worker.is_alive()
+    assert not subgen._settling
+    assert not admitted
