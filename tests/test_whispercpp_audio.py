@@ -117,3 +117,27 @@ def test_detect_language_clip_is_downmixed_to_mono(monkeypatch):
     assert seen.get("ac") == 1 and seen.get("ar") == 16000
     # from a temp file, not stdin (a pipe returned ~25 s of a 30 s request)
     assert seen["src"] != "pipe:0" and os.path.basename(seen["src"]).startswith("subgen_detect_")
+
+
+def test_path_detection_clip_is_downmixed_to_mono(monkeypatch):
+    # detect_language_task (SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE) cuts its clip here; faster-whisper reads the
+    # samples as mono, so a stereo or 5.1 clip must be downmixed by ffmpeg (#400).
+    seen = {}
+
+    class FakeStream:
+        def __init__(self, kwargs):
+            seen.update(kwargs)
+
+        def run(self, **k):
+            return b"RIFF", b""
+
+    class FakeInput:
+        def output(self, *a, **kwargs):
+            return FakeStream(kwargs)
+
+    # raising=False: with ffmpeg stubbed by a MagicMock, the previous test's undo deletes .input, and a Mock
+    # remembers deleted attributes
+    monkeypatch.setattr(subgen.ffmpeg, "input", lambda src, **k: FakeInput(), raising=False)
+    monkeypatch.setattr(subgen, "_media_duration", lambda p: 3600.0)
+    subgen.extract_audio_segment_to_memory("/media/show.mkv", 0, 30)
+    assert seen.get("ac") == 1 and seen.get("ar") == 16000
