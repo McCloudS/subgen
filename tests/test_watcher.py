@@ -286,6 +286,35 @@ def test_normal_new_media_file_is_admitted(watcher, monkeypatch, tmp_path):
     assert subgen.path_mapping(str(media)) in admitted
 
 
+def test_pause_shorter_than_settle_window_does_not_admit_half_written_file(
+    watcher, monkeypatch, tmp_path
+):
+    admitted = []
+    monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", 3)
+    monkeypatch.setattr(
+        subgen,
+        "gen_subtitles_queue",
+        lambda path, *args: admitted.append((path, (tmp_path / path).stat().st_size)) or True,
+    )
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    media = tmp_path / "episode.mkv"
+    with media.open("wb") as output:
+        output.write(b"a" * 4096)
+        output.flush()
+        time.sleep(2)
+        assert admitted == []
+        output.write(b"b" * 4096)
+        output.flush()
+    written_at = time.monotonic()
+
+    _wait_for(lambda: admitted, timeout=8)
+    assert time.monotonic() - written_at >= 2
+    time.sleep(3 + TEST_TICK_SECONDS * 2)
+    assert admitted == [(str(media), 8192)]
+
+
 def test_concurrent_growing_files_settle_once_and_callbacks_return_quickly(
     watcher, monkeypatch, tmp_path
 ):

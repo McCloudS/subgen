@@ -51,6 +51,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -4070,7 +4071,22 @@ _watcher_lock = threading.Lock()
 _watcher_start_lock = threading.Lock()
 _watcher_stopped = False
 WATCH_POLL_SECONDS = 1.0
-WATCH_SETTLE_SECONDS = 5
+
+def _watch_settle_seconds(default=15.0):
+    """WATCH_SETTLE_SECONDS: how long a file's size must stay unchanged before it is queued."""
+    value = os.getenv('WATCH_SETTLE_SECONDS')
+    if not value:
+        return default
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = None
+    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+        logging.warning(f"Invalid WATCH_SETTLE_SECONDS={value!r}, using {default}")
+        return default
+    return seconds
+
+WATCH_SETTLE_SECONDS = _watch_settle_seconds()
 WATCH_TICK_SECONDS = 1
 _settling = {}
 _settling_lock = threading.Lock()
