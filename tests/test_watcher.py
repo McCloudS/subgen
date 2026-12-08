@@ -603,3 +603,58 @@ def test_file_still_locked_by_its_writer_waits_another_window(watcher, monkeypat
     _wait_for(lambda: admitted, timeout=settle * 4)
     assert admitted == [str(media)]
     assert time.monotonic() - unlocked_at < settle + 1.0
+
+
+def test_startup_jobs_watch_with_startup_scan_skipped(watcher, monkeypatch, tmp_path):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path))
+    monkeypatch.setattr(subgen, "skip_startup_scan", True)
+    monkeypatch.setattr(subgen, "restore_queue", lambda: 0)
+
+    subgen._startup_jobs()
+    _wait_for(lambda: subgen._observer is not None and subgen._observer.is_alive())
+    assert subgen._watched_roots == {str(tmp_path)}
+    time.sleep(subgen.WATCH_POLL_SECONDS * 2)
+
+    media = tmp_path / "episode.mkv"
+    media.write_bytes(b"media")
+
+    _wait_for(lambda: admitted, timeout=3)
+    assert subgen.path_mapping(str(media)) in admitted
+
+
+def test_file_created_during_startup_restore_is_admitted(watcher, monkeypatch, tmp_path):
+    admitted = []
+    restoring = threading.Event()
+    finish_restore = threading.Event()
+
+    def slow_restore():
+        restoring.set()
+        finish_restore.wait(15)
+        return 0
+
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path))
+    monkeypatch.setattr(subgen, "skip_startup_scan", False)
+    monkeypatch.setattr(subgen, "restore_queue", slow_restore)
+
+    jobs = threading.Thread(target=subgen._startup_jobs, daemon=True)
+    jobs.start()
+    try:
+        assert restoring.wait(5)
+        # The restore (and so the scan after it) has not finished, yet the folder is already watched.
+        _wait_for(lambda: subgen._observer is not None and subgen._observer.is_alive())
+        assert subgen._watched_roots == {str(tmp_path)}
+        assert jobs.is_alive()
+        time.sleep(subgen.WATCH_POLL_SECONDS * 2)
+
+        media = tmp_path / "episode.mkv"
+        media.write_bytes(b"media")
+
+        _wait_for(lambda: admitted, timeout=3)
+        assert jobs.is_alive(), "the file must be admitted by the watcher, not the scan"
+        assert subgen.path_mapping(str(media)) in admitted
+    finally:
+        finish_restore.set()
+        jobs.join(timeout=10)
