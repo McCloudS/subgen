@@ -4072,29 +4072,65 @@ class NewFileHandler(FileSystemEventHandler):
 _observer = None
 _watched_roots = set()
 _watcher_lock = threading.Lock()
+_watcher_start_lock = threading.Lock()
 _watcher_stopped = False
 WATCH_POLL_SECONDS = 1.0
 
 
+def _stop_observer_nonblocking(observer):
+    """Stops a watchdog observer without letting a slow callback or snapshot hold up the caller."""
+    try:
+        # observer.stop() takes the lock that a running callback holds, so stop it from a
+        # helper thread: a slow callback must not hold up shutdown. The watcher's threads
+        # are daemons and end with the process.
+        stopper = threading.Thread(target=observer.stop, daemon=True, name="watcher-stop")
+        stopper.start()
+        stopper.join(timeout=1)
+        # A stop during startup can reach an observer whose start() hasn't run yet: there is
+        # nothing to join then, and join() would raise.
+        if not stopper.is_alive() and observer.ident is not None:
+            observer.join(timeout=1)
+        if observer.is_alive():
+            logging.debug("File watcher is still finishing a file check; it stops when the process exits")
+    except Exception:
+        logging.exception("Failed to stop file watcher observer")
+
+
 def _watch_folders(paths):
     global _observer
-    with _watcher_lock:
-        if _watcher_stopped:
+    # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
+    # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
+    # _watcher_lock is only held for the bookkeeping so stop_watching() never waits on a snapshot.
+    with _watcher_start_lock:
+        with _watcher_lock:
+            if _watcher_stopped:
+                return
+            observer = _observer
+            created = observer is None
+            new_roots = []
+            for path in paths:
+                if not os.path.isdir(path):
+                    continue
+                path = os.path.abspath(path)
+                if any(path == root or path.startswith(root.rstrip(os.sep) + os.sep) for root in _watched_roots):
+                    continue
+                if observer is None:
+                    observer = _observer = Observer(timeout=WATCH_POLL_SECONDS)
+                _watched_roots.add(path)
+                new_roots.append(path)
+        if observer is None:
             return
-        start_observer = _observer is None
-        for path in paths:
-            if not os.path.isdir(path):
-                continue
-            path = os.path.abspath(path)
-            if any(path == root or path.startswith(root.rstrip(os.sep) + os.sep) for root in _watched_roots):
-                continue
-            if _observer is None:
-                _observer = Observer(timeout=WATCH_POLL_SECONDS)
-            _observer.schedule(NewFileHandler(), path, recursive=True)
-            _watched_roots.add(path)
-            logging.info(f"Watching for new files in {path}")
-        if start_observer and _observer is not None:
-            _observer.start()
+        try:
+            for path in new_roots:
+                observer.schedule(NewFileHandler(), path, recursive=True)
+                logging.info(f"Watching for new files in {path}")
+            if created:
+                observer.start()
+        finally:
+            with _watcher_lock:
+                stopped = _watcher_stopped
+            if stopped:
+                _stop_observer_nonblocking(observer)
 
 
 def stop_watching():
@@ -4104,18 +4140,7 @@ def stop_watching():
         observer = _observer
         try:
             if observer is not None:
-                # observer.stop() takes the lock that a running callback holds, so stop it from a
-                # helper thread: a slow callback must not hold up shutdown. The watcher's threads
-                # are daemons and end with the process.
-                stopper = threading.Thread(target=observer.stop, daemon=True, name="watcher-stop")
-                stopper.start()
-                stopper.join(timeout=1)
-                if not stopper.is_alive():
-                    observer.join(timeout=1)
-                if observer.is_alive():
-                    logging.debug("File watcher is still finishing a file check; it stops when the process exits")
-        except Exception:
-            logging.exception("Failed to stop file watcher observer")
+                _stop_observer_nonblocking(observer)
         finally:
             _observer = None
             _watched_roots.clear()

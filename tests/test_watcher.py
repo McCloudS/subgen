@@ -1,9 +1,11 @@
 """Integration tests for the process-wide folder watcher."""
 import asyncio
 import importlib
+import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -161,3 +163,55 @@ def test_single_observer_admits_new_media_file(watcher, monkeypatch, tmp_path):
 
     _wait_for(lambda: admitted, timeout=20)
     assert admitted == [str(media)]
+
+
+def test_stop_watching_does_not_wait_for_slow_first_snapshot(watcher, monkeypatch, tmp_path):
+    root = tmp_path / "library"
+    child = root / "season"
+    child.mkdir(parents=True)
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow_listdir(path="."):
+        # Only the first listing (the emitter's baseline snapshot) is slow.
+        if not calls:
+            calls.append(path)
+            entered.set()
+            release.wait(3)
+        # watchdog's snapshot expects os.scandir() entries, not names.
+        with os.scandir(path) as entries:
+            return list(entries)
+
+    def make_observer(timeout):
+        return real_polling.PollingObserverVFS(os.stat, slow_listdir, polling_interval=timeout)
+
+    monkeypatch.setattr(subgen, "Observer", make_observer)
+
+    errors = []
+
+    def run(paths):
+        try:
+            subgen._watch_folders(paths)
+        except BaseException as e:  # a crash in the start path must fail the test, not look like "done"
+            errors.append(e)
+
+    starter = threading.Thread(target=run, args=((str(root),),))
+    starter.start()
+    assert entered.wait(5), "the baseline snapshot never started"
+    observer = subgen._observer
+
+    nested = threading.Thread(target=run, args=((str(child),),))
+    nested.start()
+
+    began = time.monotonic()
+    subgen.stop_watching()
+    assert time.monotonic() - began < 2
+
+    release.set()
+    starter.join(timeout=10)
+    nested.join(timeout=10)
+    assert not starter.is_alive()
+    assert not nested.is_alive()
+    assert errors == []
+    _wait_for(lambda: not observer.is_alive(), timeout=5)
