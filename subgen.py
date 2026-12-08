@@ -2586,6 +2586,11 @@ def start_model():
     if transcribe_backend == 'whispercpp':
         _ensure_whispercpp_model()
         return
+    # Let a cleanup that is already unloading finish first (#405): otherwise this sees the model that is
+    # being unloaded as still loaded. Callers are counted as busy before they get here, so a cleanup that
+    # starts later finds the system not idle and skips. Not held across the load.
+    with model_cleanup_lock:
+        pass
     with model_load_lock:
         if model is None:
             logging.debug("Model was purged, need to re-create")
