@@ -4108,10 +4108,9 @@ _settling = {}
 _settling_lock = threading.Lock()
 _settle_stop = threading.Event()
 _settle_worker = None
-_admit_jobs = None  # queue of settled paths for the admit threads; None means admit inline
+_admit_jobs = None  # queue of settled paths for the admit threads
 _admit_threads = []
-_admitting = set()  # paths queued for or being checked by an admit thread
-_admitting_lock = threading.Lock()
+_admitting = set()  # paths queued for or being checked by an admit thread; guarded by _settling_lock
 
 
 def _admit_settled(file_path):
@@ -4133,7 +4132,7 @@ def _admit_files(jobs):
         try:
             _admit_settled(file_path)
         finally:
-            with _admitting_lock:
+            with _settling_lock:
                 _admitting.discard(file_path)
 
 
@@ -4166,23 +4165,20 @@ def _settle_files(stop_event):
                         continue
                     if now - last_event < WATCH_SETTLE_SECONDS:
                         continue
+                    if file_path in _admitting:
+                        # An earlier check of this file is still running. Keep it settling and
+                        # look again next tick, so a change made since isn't lost.
+                        continue
                     jobs = _admit_jobs
-                    if jobs is not None:
-                        with _admitting_lock:
-                            if file_path in _admitting:
-                                # An earlier check of this file is still running. Keep it settling
-                                # and look again next tick, so a change made since isn't lost.
-                                continue
-                            _admitting.add(file_path)
+                    if jobs is None:  # stop_watching() is tearing down
+                        return
+                    _admitting.add(file_path)
                     _settling.pop(file_path)
                 logging.debug(
                     f"Settled {file_path} after {time.monotonic() - first_seen:.1f}s "
-                    f"({changes} size changes), checking it"
+                    f"({changes} size change{'' if changes == 1 else 's'}), checking it"
                 )
-                if jobs is None:
-                    _admit_settled(file_path)
-                else:
-                    jobs.put(file_path)
+                jobs.put(file_path)
             except Exception:
                 logging.exception(f"Failed to process settled file {file_path}")
 
@@ -4231,12 +4227,13 @@ def _watch_folders(paths):
                 new_roots.append(path)
             if created and observer is not None:
                 _settle_stop.clear()
-                workers = _probe_workers()
-                _admit_jobs = queue.Queue() if workers > 1 else None
+                # Files that settle together are checked in parallel, so one slow ffprobe doesn't
+                # hold up the rest. PROBE_WORKERS of 0 or 1 still gets one admit thread.
+                _admit_jobs = queue.Queue()
                 _admit_threads = [
                     threading.Thread(target=_admit_files, args=(_admit_jobs,), daemon=True,
                                      name=f"watcher-admit-{i}")
-                    for i in range(workers if _admit_jobs is not None else 0)
+                    for i in range(max(1, _probe_workers()))
                 ]
                 for t in _admit_threads:
                     t.start()
@@ -4292,9 +4289,8 @@ def stop_watching():
             _settle_worker = None
             _admit_jobs = None
             _admit_threads = []
-            with _admitting_lock:
-                _admitting.clear()
             with _settling_lock:
+                _admitting.clear()
                 _settling.clear()
             _watched_roots.clear()
 

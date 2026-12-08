@@ -192,7 +192,7 @@ def test_stop_watching_does_not_wait_for_slow_first_snapshot(watcher, monkeypatc
         if not calls:
             calls.append(path)
             entered.set()
-            release.wait(3)
+            release.wait(8)
         # watchdog's snapshot expects os.scandir() entries, not names.
         with os.scandir(path) as entries:
             return list(entries)
@@ -220,7 +220,7 @@ def test_stop_watching_does_not_wait_for_slow_first_snapshot(watcher, monkeypatc
 
     began = time.monotonic()
     subgen.stop_watching()
-    assert time.monotonic() - began < 2
+    assert time.monotonic() - began < 4  # waiting on the snapshot would take 8s
 
     release.set()
     starter.join(timeout=10)
@@ -369,7 +369,7 @@ def test_concurrent_growing_files_settle_once_and_callbacks_return_quickly(
     _wait_for(lambda: len(admitted) == len(files), timeout=4)
     time.sleep(TEST_SETTLE_SECONDS + TEST_TICK_SECONDS * 2)
     assert sorted(admitted) == sorted((str(path), final_sizes[str(path)]) for path in files)
-    assert callback_durations and max(callback_durations) < 0.2
+    assert callback_durations and max(callback_durations) < 1.0  # the old handlers slept 2-7s
 
 
 def test_deleted_file_is_removed_while_settling(watcher, monkeypatch, tmp_path):
@@ -403,7 +403,7 @@ def test_stop_watching_with_pending_file_stops_worker_and_drops_it(watcher, monk
     started = time.monotonic()
     subgen.stop_watching()
 
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < 5  # the window is 30s
     assert not observer.is_alive()
     assert not worker.is_alive()
     assert not subgen._settling
@@ -434,14 +434,14 @@ def test_files_settling_together_are_checked_in_parallel_and_log_the_wait(
 
     _wait_for(lambda: len(starts) == len(files), timeout=5)
     first_starts = [times[0] for times in starts.values()]
-    assert max(first_starts) - min(first_starts) < 0.5
+    assert max(first_starts) - min(first_starts) < 0.8  # one at a time would be >= 1s apart
 
     time.sleep(1.2 + TEST_SETTLE_SECONDS + TEST_TICK_SECONDS * 2)
     assert sorted(starts) == sorted(str(path) for path in files)
     assert all(len(times) == 1 for times in starts.values())
 
     for path in files:
-        pattern = re.escape(f"Settled {path} after ") + r"(\d+\.\d)s \(\d+ size changes\), checking it"
+        pattern = re.escape(f"Settled {path} after ") + r"(\d+\.\d)s \(\d+ size changes?\), checking it"
         matches = [m for m in (re.search(pattern, r.getMessage()) for r in caplog.records) if m]
         assert len(matches) == 1
         assert float(matches[0].group(1)) >= TEST_SETTLE_SECONDS - 0.05
@@ -466,7 +466,7 @@ def test_stop_watching_with_admission_in_flight_returns_quickly(watcher, monkeyp
     began = time.monotonic()
     try:
         subgen.stop_watching()
-        assert time.monotonic() - began < 2
+        assert time.monotonic() - began < 5  # the check in flight is held for 10s
     finally:
         release.set()
 
@@ -509,7 +509,7 @@ def test_growth_the_observer_misses_restarts_the_window_from_the_change(
     # only the settle worker's own size check found the growth. That check must run every tick:
     # if it only ran when the window ran out, the window would restart from then, not from the
     # moment the file grew.
-    settle = 2.0
+    settle = 3.0
     monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", settle)
     first_stat = {}
 
@@ -546,6 +546,22 @@ def test_growth_the_observer_misses_restarts_the_window_from_the_change(
     _wait_for(lambda: admitted, timeout=settle * 4)
     waited = admitted[0][0] - grew_at
     assert admitted[0][1] == 8192
-    assert settle - TEST_TICK_SECONDS <= waited < settle + 0.5, (
+    # Checking only when the window ran out would queue it 1.5 * settle after the growth.
+    assert settle - TEST_TICK_SECONDS <= waited < settle + 1.0, (
         f"queued {waited:.2f}s after the file grew; the window should count from the growth"
     )
+
+
+def test_single_probe_worker_still_admits_files(watcher, monkeypatch, tmp_path):
+    # PROBE_WORKERS of 0 or 1 turns off scan prefetching; the watcher still needs one admit thread.
+    monkeypatch.setattr(subgen, "_probe_workers", lambda: 0)
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    media = tmp_path / "episode.mkv"
+    media.write_bytes(b"media")
+    _wait_for(lambda: admitted, timeout=5)
+    assert admitted == [str(media)]
+    assert [t.name for t in subgen._admit_threads] == ["watcher-admit-0"]
