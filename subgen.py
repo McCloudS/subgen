@@ -4009,7 +4009,11 @@ def path_mapping(fullpath):
         return fullpath.replace(path_mapping_from, path_mapping_to)
     return fullpath
 
-def is_file_stable(file_path, wait_time=2, check_intervals=3):
+WATCH_STABILITY_WAIT_SECONDS = 2
+WATCH_CREATED_GRACE_SECONDS = 5
+
+
+def is_file_stable(file_path, wait_time=WATCH_STABILITY_WAIT_SECONDS, check_intervals=3):
     """Returns True if the file size is stable for a given number of checks."""
     if not os.path.exists(file_path):
         return False
@@ -4046,27 +4050,31 @@ def _is_in_skipped_dir(file_path: str) -> bool:
 class NewFileHandler(FileSystemEventHandler):
     """Watchdog handler that queues newly created or modified media files."""
 
-    def create_subtitle(self, event):
-        if not event.is_directory:
-            file_path = event.src_path
-            if _is_in_skipped_dir(file_path):
-                logging.info(f"Skipping (skip marker present): {file_path}")
-                return
-            if has_audio(file_path):
-                logging.info(f"File: {path_mapping(file_path)} was added")
-                gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate)
+    def create_subtitle(self, file_path):
+        if _is_in_skipped_dir(file_path):
+            logging.info(f"Skipping (skip marker present): {file_path}")
+            return
+        mapped_path = path_mapping(file_path)
+        if gen_subtitles_queue(mapped_path, transcribe_or_translate):
+            logging.info(f"File: {mapped_path} was added")
 
-    def handle_event(self, event):
-        """Wait for file stability before processing."""
-        if is_file_stable(event.src_path):
-            self.create_subtitle(event)
+    def handle_event(self, event, file_path, created=False):
+        """Wait for a wanted media file to stabilize before processing."""
+        if event.is_directory or not (has_video_extension(file_path) or has_audio_extension(file_path)):
+            return
+        if created:
+            time.sleep(WATCH_CREATED_GRACE_SECONDS)
+        if is_file_stable(file_path, wait_time=WATCH_STABILITY_WAIT_SECONDS):
+            self.create_subtitle(file_path)
 
     def on_created(self, event):
-        time.sleep(5)  # Extra buffer time for new files
-        self.handle_event(event)
+        self.handle_event(event, event.src_path, created=True)
 
     def on_modified(self, event):
-        self.handle_event(event)
+        self.handle_event(event, event.src_path)
+
+    def on_moved(self, event):
+        self.handle_event(event, event.dest_path, created=True)
 
 
 _observer = None
@@ -4097,6 +4105,7 @@ def _stop_observer_nonblocking(observer):
 
 
 def _watch_folders(paths):
+    """Start the process-wide observer and add any new folder roots."""
     global _observer
     # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
     # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
@@ -4134,6 +4143,7 @@ def _watch_folders(paths):
 
 
 def stop_watching():
+    """Stop the process-wide observer and prevent it from restarting."""
     global _observer, _watcher_stopped
     with _watcher_lock:
         _watcher_stopped = True
