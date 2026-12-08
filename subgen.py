@@ -288,7 +288,10 @@ async def lifespan(app: FastAPI):
             else:
                 transcribe_existing(transcribe_folders)
     threading.Thread(target=startup_jobs, daemon=True).start()
-    yield
+    try:
+        yield
+    finally:
+        stop_watching()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -4066,6 +4069,83 @@ class NewFileHandler(FileSystemEventHandler):
         self.handle_event(event)
 
 
+_observer = None
+_watched_roots = set()
+_watcher_lock = threading.Lock()
+_watcher_start_lock = threading.Lock()
+_watcher_stopped = False
+WATCH_POLL_SECONDS = 1.0
+
+
+def _stop_observer_nonblocking(observer):
+    """Stops a watchdog observer without letting a slow callback or snapshot hold up the caller."""
+    try:
+        # observer.stop() takes the lock that a running callback holds, so stop it from a
+        # helper thread: a slow callback must not hold up shutdown. The watcher's threads
+        # are daemons and end with the process.
+        stopper = threading.Thread(target=observer.stop, daemon=True, name="watcher-stop")
+        stopper.start()
+        stopper.join(timeout=1)
+        # A stop during startup can reach an observer whose start() hasn't run yet: there is
+        # nothing to join then, and join() would raise.
+        if not stopper.is_alive() and observer.ident is not None:
+            observer.join(timeout=1)
+        if observer.is_alive():
+            logging.debug("File watcher is still finishing a file check; it stops when the process exits")
+    except Exception:
+        logging.exception("Failed to stop file watcher observer")
+
+
+def _watch_folders(paths):
+    global _observer
+    # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
+    # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
+    # _watcher_lock is only held for the bookkeeping so stop_watching() never waits on a snapshot.
+    with _watcher_start_lock:
+        with _watcher_lock:
+            if _watcher_stopped:
+                return
+            observer = _observer
+            created = observer is None
+            new_roots = []
+            for path in paths:
+                if not os.path.isdir(path):
+                    continue
+                path = os.path.abspath(path)
+                if any(path == root or path.startswith(root.rstrip(os.sep) + os.sep) for root in _watched_roots):
+                    continue
+                if observer is None:
+                    observer = _observer = Observer(timeout=WATCH_POLL_SECONDS)
+                _watched_roots.add(path)
+                new_roots.append(path)
+        if observer is None:
+            return
+        try:
+            for path in new_roots:
+                observer.schedule(NewFileHandler(), path, recursive=True)
+                logging.info(f"Watching for new files in {path}")
+            if created:
+                observer.start()
+        finally:
+            with _watcher_lock:
+                stopped = _watcher_stopped
+            if stopped:
+                _stop_observer_nonblocking(observer)
+
+
+def stop_watching():
+    global _observer, _watcher_stopped
+    with _watcher_lock:
+        _watcher_stopped = True
+        observer = _observer
+        try:
+            if observer is not None:
+                _stop_observer_nonblocking(observer)
+        finally:
+            _observer = None
+            _watched_roots.clear()
+
+
 def _probe_workers() -> int:
     """PROBE_WORKERS: threads that pre-warm the probe cache during a scan; <=1 disables prefetch."""
     if hasattr(os, "process_cpu_count"):
@@ -4185,12 +4265,7 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
                      f"(the rest had no audio, aren't media files, were already queued, or matched a skip rule).")
     # Set up the observer to watch for new files
     if monitor:
-        observer = Observer()
-        for path in transcribe_folders:
-            if os.path.isdir(path):
-                handler = NewFileHandler()
-                observer.schedule(handler, path, recursive=True)
-        observer.start()
+        _watch_folders(transcribe_folders)
         logging.info("Finished searching and queueing files for transcription. Now watching for new files.")
     return summary
 

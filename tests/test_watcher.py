@@ -1,0 +1,217 @@
+"""Integration tests for the process-wide folder watcher."""
+import asyncio
+import importlib
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+
+def _import_real(name):
+    """Import a real package that conftest replaces with MagicMock."""
+    family = [key for key in sys.modules if key == name or key.startswith(name + ".")]
+    saved = {key: sys.modules.pop(key) for key in family}
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+    finally:
+        for key in list(sys.modules):
+            if key == name or key.startswith(name + "."):
+                del sys.modules[key]
+        sys.modules.update(saved)
+
+
+def _import_real_watchdog():
+    """Import real watchdog submodules while removing conftest's whole mocked family."""
+    family = [key for key in sys.modules if key == "watchdog" or key.startswith("watchdog.")]
+    saved = {key: sys.modules.pop(key) for key in family}
+    try:
+        return (
+            importlib.import_module("watchdog.observers.polling"),
+            importlib.import_module("watchdog.events"),
+        )
+    except ImportError:
+        return None, None
+    finally:
+        for key in list(sys.modules):
+            if key == "watchdog" or key.startswith("watchdog."):
+                del sys.modules[key]
+        sys.modules.update(saved)
+
+
+real_polling, real_events = _import_real_watchdog()
+if real_polling is None or real_events is None:
+    pytest.skip("watchdog is not importable", allow_module_level=True)
+
+real_ffmpeg = _import_real("ffmpeg")
+
+import subgen  # noqa: E402
+
+
+class _Handler(subgen.NewFileHandler, real_events.FileSystemEventHandler):
+    pass
+
+
+@pytest.fixture
+def watcher(monkeypatch):
+    subgen.stop_watching()
+    subgen._watcher_stopped = False
+    monkeypatch.setattr(subgen, "Observer", real_polling.PollingObserver)
+    monkeypatch.setattr(subgen, "NewFileHandler", _Handler)
+    monkeypatch.setattr(subgen, "WATCH_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(subgen, "monitor", True)
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda *args, **kwargs: False)
+    yield
+    subgen.stop_watching()
+    subgen._watcher_stopped = False
+
+
+def _wait_for(predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    assert predicate(), "condition was not met before timeout"
+
+
+def test_repeated_scans_and_nested_path_keep_one_watch(watcher, tmp_path):
+    root = tmp_path / "library"
+    child = root / "season"
+    child.mkdir(parents=True)
+
+    subgen.transcribe_existing(str(root))
+    observer = subgen._observer
+    subgen.transcribe_existing(str(root))
+    subgen.transcribe_existing(str(child))
+
+    assert subgen._observer is observer
+    assert observer.is_alive()
+    assert subgen._watched_roots == {str(root)}
+    assert len(observer.emitters) == 1
+
+
+def test_distinct_folder_uses_same_observer(watcher, tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+
+    subgen._watch_folders((str(first),))
+    observer = subgen._observer
+    subgen._watch_folders((str(second),))
+
+    assert subgen._observer is observer
+    assert observer.is_alive()
+    assert subgen._watched_roots == {str(first), str(second)}
+    assert len(observer.emitters) == 2
+    assert all(emitter.is_alive() for emitter in observer.emitters)
+
+
+def test_stop_watching_stops_threads_and_prevents_restart(watcher, tmp_path):
+    subgen._watch_folders((str(tmp_path),))
+    observer = subgen._observer
+    emitters = tuple(observer.emitters)
+
+    subgen.stop_watching()
+    subgen._watch_folders((str(tmp_path),))
+
+    assert not observer.is_alive()
+    assert all(not emitter.is_alive() for emitter in emitters)
+    assert subgen._observer is None
+    assert not subgen._watched_roots
+    assert subgen._watcher_stopped
+
+
+def test_lifespan_exit_stops_observer(watcher, monkeypatch, tmp_path):
+    monkeypatch.setattr(subgen, "transcribe_folders", str(tmp_path))
+    monkeypatch.setattr(subgen, "skip_startup_scan", False)
+    monkeypatch.setattr(subgen, "restore_queue", lambda: None)
+
+    async def run():
+        async with subgen.lifespan(subgen.app):
+            _wait_for(lambda: subgen._observer is not None and subgen._observer.is_alive())
+            observer = subgen._observer
+            assert subgen._watched_roots == {str(tmp_path)}
+        return observer
+
+    observer = asyncio.run(run())
+    assert not observer.is_alive()
+    assert subgen._watcher_stopped
+
+
+def test_single_observer_admits_new_media_file(watcher, monkeypatch, tmp_path):
+    if real_ffmpeg is None or not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("real ffmpeg-python and ffmpeg/ffprobe are required")
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    monkeypatch.setattr(subgen, "ffmpeg", real_ffmpeg)
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(subgen.WATCH_POLL_SECONDS * 2)
+    media = tmp_path / "episode.mkv"
+    source = tmp_path.parent / f"{tmp_path.name}-episode.mkv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1",
+         "-f", "lavfi", "-i", "sine=d=1", "-c:v", "mpeg4", "-c:a", "aac", str(source)],
+        check=True,
+    )
+    shutil.move(source, media)
+
+    _wait_for(lambda: admitted, timeout=20)
+    assert admitted == [str(media)]
+
+
+def test_stop_watching_does_not_wait_for_slow_first_snapshot(watcher, monkeypatch, tmp_path):
+    root = tmp_path / "library"
+    child = root / "season"
+    child.mkdir(parents=True)
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow_listdir(path="."):
+        # Only the first listing (the emitter's baseline snapshot) is slow.
+        if not calls:
+            calls.append(path)
+            entered.set()
+            release.wait(3)
+        # watchdog's snapshot expects os.scandir() entries, not names.
+        with os.scandir(path) as entries:
+            return list(entries)
+
+    def make_observer(timeout):
+        return real_polling.PollingObserverVFS(os.stat, slow_listdir, polling_interval=timeout)
+
+    monkeypatch.setattr(subgen, "Observer", make_observer)
+
+    errors = []
+
+    def run(paths):
+        try:
+            subgen._watch_folders(paths)
+        except BaseException as e:  # a crash in the start path must fail the test, not look like "done"
+            errors.append(e)
+
+    starter = threading.Thread(target=run, args=((str(root),),))
+    starter.start()
+    assert entered.wait(5), "the baseline snapshot never started"
+    observer = subgen._observer
+
+    nested = threading.Thread(target=run, args=((str(child),),))
+    nested.start()
+
+    began = time.monotonic()
+    subgen.stop_watching()
+    assert time.monotonic() - began < 2
+
+    release.set()
+    starter.join(timeout=10)
+    nested.join(timeout=10)
+    assert not starter.is_alive()
+    assert not nested.is_alive()
+    assert errors == []
+    _wait_for(lambda: not observer.is_alive(), timeout=5)
