@@ -46,11 +46,13 @@ import ast
 import asyncio
 import ctypes
 import ctypes.util
+import errno
 import gc
 import hashlib
 import io
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -4009,29 +4011,6 @@ def path_mapping(fullpath):
         return fullpath.replace(path_mapping_from, path_mapping_to)
     return fullpath
 
-WATCH_STABILITY_WAIT_SECONDS = 2
-WATCH_CREATED_GRACE_SECONDS = 5
-
-
-def is_file_stable(file_path, wait_time=WATCH_STABILITY_WAIT_SECONDS, check_intervals=3):
-    """Returns True if the file size is stable for a given number of checks."""
-    if not os.path.exists(file_path):
-        return False
-
-    previous_size = -1
-    for _ in range(check_intervals):
-        try:
-            current_size = os.path.getsize(file_path)
-        except OSError:
-            return False  # File might still be inaccessible
-
-        if current_size == previous_size:
-            return True  # File is stable
-        previous_size = current_size
-        time.sleep(wait_time)
-
-    return False  # File is still changing
-
 SKIP_MARKER = ".subgen_skip"
 
 
@@ -4058,23 +4037,40 @@ class NewFileHandler(FileSystemEventHandler):
         if gen_subtitles_queue(mapped_path, transcribe_or_translate):
             logging.info(f"File: {mapped_path} was added")
 
-    def handle_event(self, event, file_path, created=False):
-        """Wait for a wanted media file to stabilize before processing."""
+    def handle_event(self, event, file_path):
+        """Record a wanted media path for the settle worker."""
         if event.is_directory or not (has_video_extension(file_path) or has_audio_extension(file_path)):
             return
-        if created:
-            time.sleep(WATCH_CREATED_GRACE_SECONDS)
-        if is_file_stable(file_path, wait_time=WATCH_STABILITY_WAIT_SECONDS):
-            self.create_subtitle(file_path)
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            with _settling_lock:
+                _settling.pop(file_path, None)
+            return
+        now = time.monotonic()
+        with _settling_lock:
+            previous = _settling.get(file_path)
+            if previous is None:
+                _settling[file_path] = _Settling(now, size, now, 0)
+            else:
+                _settling[file_path] = _Settling(
+                    now, size, previous.first_seen, previous.changes + (size != previous.size)
+                )
 
     def on_created(self, event):
-        self.handle_event(event, event.src_path, created=True)
+        self.handle_event(event, event.src_path)
 
     def on_modified(self, event):
         self.handle_event(event, event.src_path)
 
     def on_moved(self, event):
-        self.handle_event(event, event.dest_path, created=True)
+        with _settling_lock:
+            _settling.pop(event.src_path, None)
+        self.handle_event(event, event.dest_path)
+
+    def on_deleted(self, event):
+        with _settling_lock:
+            _settling.pop(event.src_path, None)
 
 
 _observer = None
@@ -4083,6 +4079,131 @@ _watcher_lock = threading.Lock()
 _watcher_start_lock = threading.Lock()
 _watcher_stopped = False
 WATCH_POLL_SECONDS = 1.0
+
+def _watch_settle_seconds(default=15.0):
+    """WATCH_SETTLE_SECONDS: how long a file's size must stay unchanged before it is queued."""
+    value = os.getenv('WATCH_SETTLE_SECONDS')
+    if not value:
+        return default
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = None
+    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+        logging.warning(f"Invalid WATCH_SETTLE_SECONDS={value!r}, using {default}")
+        return default
+    return seconds
+
+WATCH_SETTLE_SECONDS = _watch_settle_seconds()
+WATCH_TICK_SECONDS = 1
+
+
+class _Settling(NamedTuple):
+    last_event: float  # monotonic time of the latest event or size change
+    size: int  # size recorded at that point
+    first_seen: float  # monotonic time of the first event for this path
+    changes: int  # how many times the size differed from the previous record
+
+
+_settling = {}
+_settling_lock = threading.Lock()
+_settle_stop = threading.Event()
+_settle_worker = None
+_admit_jobs = None  # queue of (path, settle record) for the admit threads
+_admit_threads = []
+_admitting = set()  # paths queued for or being checked by an admit thread; guarded by _settling_lock
+
+
+def _still_being_written(file_path):
+    """True if another program has the file open and won't let anyone else read it yet.
+
+    A Windows copy to a Samba share sets the file to its full size before it writes the data,
+    so the size stops changing long before the copy ends. Windows keeps the file locked until
+    the copy is done, and the Linux CIFS client reports that lock as EBUSY on open."""
+    try:
+        with open(file_path, "rb"):
+            return False
+    except OSError as e:
+        return e.errno == errno.EBUSY
+
+
+def _admit_settled(file_path, record):
+    try:
+        if _still_being_written(file_path):
+            logging.debug(f"{file_path} is still locked by the program writing it, "
+                          f"waiting another {WATCH_SETTLE_SECONDS:g}s")
+            with _settling_lock:
+                # An event since it settled has already put it back; keep that record.
+                if not _watcher_stopped and file_path not in _settling:
+                    _settling[file_path] = record._replace(last_event=time.monotonic())
+            return
+        NewFileHandler().create_subtitle(file_path)
+    except Exception:
+        logging.exception(f"Failed to process settled file {file_path}")
+
+
+def _admit_files(jobs):
+    """Admit thread: checks settled files from `jobs` until it gets None.
+
+    These are daemon threads rather than a ThreadPoolExecutor, whose workers are joined at
+    interpreter exit: a probe stuck on a slow network share must not hold up shutdown."""
+    while True:
+        job = jobs.get()
+        if job is None:
+            return
+        file_path, record = job
+        try:
+            _admit_settled(file_path, record)
+        finally:
+            with _settling_lock:
+                _admitting.discard(file_path)
+
+
+def _settle_files(stop_event):
+    while not stop_event.wait(WATCH_TICK_SECONDS):
+        now = time.monotonic()
+        with _settling_lock:
+            pending = tuple(_settling.items())
+        for file_path, (last_event, size_at_event, first_seen, changes) in pending:
+            if stop_event.is_set():
+                return
+            # Read every waiting file's size each tick, not only when its window runs out.
+            # Polling can miss a file growing (over Samba, watchdog reported no change for files
+            # that grew after they were first seen), and finding that only at the end of the
+            # window restarts the whole window from then instead of from the change.
+            try:
+                try:
+                    size = os.path.getsize(file_path)
+                except OSError:
+                    size = None
+                with _settling_lock:
+                    current = _settling.get(file_path)
+                    if current is None or current[0] != last_event:
+                        continue
+                    if size is None:
+                        _settling.pop(file_path, None)
+                        continue
+                    if size != size_at_event:
+                        _settling[file_path] = _Settling(time.monotonic(), size, first_seen, changes + 1)
+                        continue
+                    if now - last_event < WATCH_SETTLE_SECONDS:
+                        continue
+                    if file_path in _admitting:
+                        # An earlier check of this file is still running. Keep it settling and
+                        # look again next tick, so a change made since isn't lost.
+                        continue
+                    jobs = _admit_jobs
+                    if jobs is None:  # stop_watching() is tearing down
+                        return
+                    _admitting.add(file_path)
+                    record = _settling.pop(file_path)
+                logging.debug(
+                    f"Settled {file_path} after {time.monotonic() - first_seen:.1f}s "
+                    f"({changes} size change{'' if changes == 1 else 's'}), checking it"
+                )
+                jobs.put((file_path, record))
+            except Exception:
+                logging.exception(f"Failed to process settled file {file_path}")
 
 
 def _stop_observer_nonblocking(observer):
@@ -4106,7 +4227,7 @@ def _stop_observer_nonblocking(observer):
 
 def _watch_folders(paths):
     """Start the process-wide observer and add any new folder roots."""
-    global _observer
+    global _observer, _settle_worker, _admit_jobs, _admit_threads
     # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
     # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
     # _watcher_lock is only held for the bookkeeping so stop_watching() never waits on a snapshot.
@@ -4127,6 +4248,22 @@ def _watch_folders(paths):
                     observer = _observer = Observer(timeout=WATCH_POLL_SECONDS)
                 _watched_roots.add(path)
                 new_roots.append(path)
+            if created and observer is not None:
+                _settle_stop.clear()
+                # Files that settle together are checked in parallel, so one slow ffprobe doesn't
+                # hold up the rest. PROBE_WORKERS of 0 or 1 still gets one admit thread.
+                _admit_jobs = queue.Queue()
+                _admit_threads = [
+                    threading.Thread(target=_admit_files, args=(_admit_jobs,), daemon=True,
+                                     name=f"watcher-admit-{i}")
+                    for i in range(max(1, _probe_workers()))
+                ]
+                for t in _admit_threads:
+                    t.start()
+                _settle_worker = threading.Thread(
+                    target=_settle_files, args=(_settle_stop,), daemon=True, name="watcher-settle"
+                )
+                _settle_worker.start()
         if observer is None:
             return
         try:
@@ -4144,15 +4281,40 @@ def _watch_folders(paths):
 
 def stop_watching():
     """Stop the process-wide observer and prevent it from restarting."""
-    global _observer, _watcher_stopped
+    global _observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
     with _watcher_lock:
         _watcher_stopped = True
         observer = _observer
+        worker = _settle_worker
+        jobs, admit_threads = _admit_jobs, _admit_threads
         try:
+            _settle_stop.set()
+            if jobs is not None:
+                # Drop files not yet checked, then tell each admit thread to exit. One still
+                # probing a file finishes in the background; it is a daemon, so exit won't wait.
+                try:
+                    while True:
+                        jobs.get_nowait()
+                except queue.Empty:
+                    pass
+                for _ in admit_threads:
+                    jobs.put(None)
             if observer is not None:
                 _stop_observer_nonblocking(observer)
+            if worker is not None:
+                worker.join(timeout=1)
+                if worker.is_alive():
+                    logging.debug("File watcher settle worker is still stopping; it exits with the process")
+        except Exception:
+            logging.exception("Failed to stop file watcher settle worker")
         finally:
             _observer = None
+            _settle_worker = None
+            _admit_jobs = None
+            _admit_threads = []
+            with _settling_lock:
+                _admitting.clear()
+                _settling.clear()
             _watched_roots.clear()
 
 
