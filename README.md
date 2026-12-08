@@ -290,7 +290,7 @@ whisper.cpp runs on NVIDIA (CUDA), AMD and Intel GPUs including integrated graph
 | `TRANSCRIBE_FOLDERS` | `''` | Pipe-separated list (e.g., `/tv&#124;/movies`) to recurse through and queue existing media. |
 | `MONITOR` | `False` | Actively watches `TRANSCRIBE_FOLDERS` in real-time for newly pasted files. |
 | `SKIP_STARTUP_SCAN` | `False` | Skips the startup scan of `TRANSCRIBE_FOLDERS` entirely. Subgen will still watch for new files if `MONITOR` is enabled, but won't iterate existing files on start. Useful if your library is already subtitled and you only want to catch newly added files. |
-| `WATCH_SETTLE_SECONDS` | `15` | How long a new or changed media file must stop growing before the watcher queues it; raise it for slow network shares. Invalid or non-positive values log a warning and use the default. |
+| `WATCH_SETTLE_SECONDS` | `15` | How long a new or changed media file must stop growing before the watcher queues it; raise it for slow network shares. A file that the program writing it still has locked (Windows does this while it copies to a Samba share) waits another window. Invalid or non-positive values log a warning and use the default. |
 | `QUEUE_FILE` | `MODEL_PATH/subgen_queue.json` | Where queued file jobs (folder scans and Plex, Jellyfin, Emby and Tautulli webhooks) are saved, so they resume after a restart. Uploads from Bazarr aren't saved; Bazarr retries those itself. Set to an empty value to keep the queue in memory only. |
 | `PLEX_QUEUE_NEXT_EPISODE` | `False` | Auto-queues the *next* Plex episode when Subgen is triggered. |
 | `PLEX_QUEUE_SEASON` | `False` | Auto-queues the *entire remaining season* when Subgen is triggered. |

@@ -1,5 +1,6 @@
 """Integration tests for the process-wide folder watcher."""
 import asyncio
+import errno
 import importlib
 import logging
 import os
@@ -565,3 +566,40 @@ def test_single_probe_worker_still_admits_files(watcher, monkeypatch, tmp_path):
     _wait_for(lambda: admitted, timeout=5)
     assert admitted == [str(media)]
     assert [t.name for t in subgen._admit_threads] == ["watcher-admit-0"]
+
+
+def test_file_still_locked_by_its_writer_waits_another_window(watcher, monkeypatch, tmp_path):
+    # A Windows copy to a Samba share sets the full size first, so the size can hold still for
+    # the whole window while the copy goes on. Windows keeps the file locked until the copy
+    # ends, and the CIFS client reports that as EBUSY on open.
+    settle = 1.0
+    monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", settle)
+    media = tmp_path / "episode.mkv"
+    locked = threading.Event()
+    locked.set()
+    refused = []
+    real_open = open
+
+    def share_open(path, *args, **kwargs):
+        if locked.is_set() and os.fspath(path) == str(media):
+            refused.append(time.monotonic())
+            raise OSError(errno.EBUSY, os.strerror(errno.EBUSY), str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(subgen, "open", share_open, raising=False)
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    media.write_bytes(b"a" * 8192)  # full size from the start, like the Windows copy
+    time.sleep(settle * 2.5)
+    assert admitted == [], "a locked file was queued"
+    # Checked once when it settled, then again a window later instead of being dropped.
+    assert len(refused) >= 2, f"checked {len(refused)} time(s) while locked"
+
+    locked.clear()
+    unlocked_at = time.monotonic()
+    _wait_for(lambda: admitted, timeout=settle * 4)
+    assert admitted == [str(media)]
+    assert time.monotonic() - unlocked_at < settle + 1.0

@@ -46,6 +46,7 @@ import ast
 import asyncio
 import ctypes
 import ctypes.util
+import errno
 import gc
 import hashlib
 import io
@@ -4108,13 +4109,34 @@ _settling = {}
 _settling_lock = threading.Lock()
 _settle_stop = threading.Event()
 _settle_worker = None
-_admit_jobs = None  # queue of settled paths for the admit threads
+_admit_jobs = None  # queue of (path, settle record) for the admit threads
 _admit_threads = []
 _admitting = set()  # paths queued for or being checked by an admit thread; guarded by _settling_lock
 
 
-def _admit_settled(file_path):
+def _still_being_written(file_path):
+    """True if another program has the file open and won't let anyone else read it yet.
+
+    A Windows copy to a Samba share sets the file to its full size before it writes the data,
+    so the size stops changing long before the copy ends. Windows keeps the file locked until
+    the copy is done, and the Linux CIFS client reports that lock as EBUSY on open."""
     try:
+        with open(file_path, "rb"):
+            return False
+    except OSError as e:
+        return e.errno == errno.EBUSY
+
+
+def _admit_settled(file_path, record):
+    try:
+        if _still_being_written(file_path):
+            logging.debug(f"{file_path} is still locked by the program writing it, "
+                          f"waiting another {WATCH_SETTLE_SECONDS:g}s")
+            with _settling_lock:
+                # An event since it settled has already put it back; keep that record.
+                if not _watcher_stopped and file_path not in _settling:
+                    _settling[file_path] = record._replace(last_event=time.monotonic())
+            return
         NewFileHandler().create_subtitle(file_path)
     except Exception:
         logging.exception(f"Failed to process settled file {file_path}")
@@ -4126,11 +4148,12 @@ def _admit_files(jobs):
     These are daemon threads rather than a ThreadPoolExecutor, whose workers are joined at
     interpreter exit: a probe stuck on a slow network share must not hold up shutdown."""
     while True:
-        file_path = jobs.get()
-        if file_path is None:
+        job = jobs.get()
+        if job is None:
             return
+        file_path, record = job
         try:
-            _admit_settled(file_path)
+            _admit_settled(file_path, record)
         finally:
             with _settling_lock:
                 _admitting.discard(file_path)
@@ -4173,12 +4196,12 @@ def _settle_files(stop_event):
                     if jobs is None:  # stop_watching() is tearing down
                         return
                     _admitting.add(file_path)
-                    _settling.pop(file_path)
+                    record = _settling.pop(file_path)
                 logging.debug(
                     f"Settled {file_path} after {time.monotonic() - first_seen:.1f}s "
                     f"({changes} size change{'' if changes == 1 else 's'}), checking it"
                 )
-                jobs.put(file_path)
+                jobs.put((file_path, record))
             except Exception:
                 logging.exception(f"Failed to process settled file {file_path}")
 
