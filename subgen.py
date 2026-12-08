@@ -4046,8 +4046,15 @@ class NewFileHandler(FileSystemEventHandler):
             with _settling_lock:
                 _settling.pop(file_path, None)
             return
+        now = time.monotonic()
         with _settling_lock:
-            _settling[file_path] = (time.monotonic(), size)
+            previous = _settling.get(file_path)
+            if previous is None:
+                _settling[file_path] = _Settling(now, size, now, 0)
+            else:
+                _settling[file_path] = _Settling(
+                    now, size, previous.first_seen, previous.changes + (size != previous.size)
+                )
 
     def on_created(self, event):
         self.handle_event(event, event.src_path)
@@ -4088,10 +4095,46 @@ def _watch_settle_seconds(default=15.0):
 
 WATCH_SETTLE_SECONDS = _watch_settle_seconds()
 WATCH_TICK_SECONDS = 1
+
+
+class _Settling(NamedTuple):
+    last_event: float  # monotonic time of the latest event or size change
+    size: int  # size recorded at that point
+    first_seen: float  # monotonic time of the first event for this path
+    changes: int  # how many times the size differed from the previous record
+
+
 _settling = {}
 _settling_lock = threading.Lock()
 _settle_stop = threading.Event()
 _settle_worker = None
+_admit_jobs = None  # queue of settled paths for the admit threads; None means admit inline
+_admit_threads = []
+_admitting = set()  # paths queued for or being checked by an admit thread
+_admitting_lock = threading.Lock()
+
+
+def _admit_settled(file_path):
+    try:
+        NewFileHandler().create_subtitle(file_path)
+    except Exception:
+        logging.exception(f"Failed to process settled file {file_path}")
+
+
+def _admit_files(jobs):
+    """Admit thread: checks settled files from `jobs` until it gets None.
+
+    These are daemon threads rather than a ThreadPoolExecutor, whose workers are joined at
+    interpreter exit: a probe stuck on a slow network share must not hold up shutdown."""
+    while True:
+        file_path = jobs.get()
+        if file_path is None:
+            return
+        try:
+            _admit_settled(file_path)
+        finally:
+            with _admitting_lock:
+                _admitting.discard(file_path)
 
 
 def _settle_files(stop_event):
@@ -4099,7 +4142,7 @@ def _settle_files(stop_event):
         now = time.monotonic()
         with _settling_lock:
             pending = tuple(_settling.items())
-        for file_path, (last_event, size_at_event) in pending:
+        for file_path, (last_event, size_at_event, first_seen, changes) in pending:
             if stop_event.is_set():
                 return
             if now - last_event < WATCH_SETTLE_SECONDS:
@@ -4117,10 +4160,25 @@ def _settle_files(stop_event):
                         _settling.pop(file_path, None)
                         continue
                     if size != size_at_event:
-                        _settling[file_path] = (time.monotonic(), size)
+                        _settling[file_path] = _Settling(time.monotonic(), size, first_seen, changes + 1)
                         continue
+                    jobs = _admit_jobs
+                    if jobs is not None:
+                        with _admitting_lock:
+                            if file_path in _admitting:
+                                # An earlier check of this file is still running. Keep it settling
+                                # and look again next tick, so a change made since isn't lost.
+                                continue
+                            _admitting.add(file_path)
                     _settling.pop(file_path)
-                NewFileHandler().create_subtitle(file_path)
+                logging.debug(
+                    f"Settled {file_path} after {time.monotonic() - first_seen:.1f}s "
+                    f"({changes} size changes), checking it"
+                )
+                if jobs is None:
+                    _admit_settled(file_path)
+                else:
+                    jobs.put(file_path)
             except Exception:
                 logging.exception(f"Failed to process settled file {file_path}")
 
@@ -4146,7 +4204,7 @@ def _stop_observer_nonblocking(observer):
 
 def _watch_folders(paths):
     """Start the process-wide observer and add any new folder roots."""
-    global _observer, _settle_worker
+    global _observer, _settle_worker, _admit_jobs, _admit_threads
     # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
     # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
     # _watcher_lock is only held for the bookkeeping so stop_watching() never waits on a snapshot.
@@ -4169,6 +4227,15 @@ def _watch_folders(paths):
                 new_roots.append(path)
             if created and observer is not None:
                 _settle_stop.clear()
+                workers = _probe_workers()
+                _admit_jobs = queue.Queue() if workers > 1 else None
+                _admit_threads = [
+                    threading.Thread(target=_admit_files, args=(_admit_jobs,), daemon=True,
+                                     name=f"watcher-admit-{i}")
+                    for i in range(workers if _admit_jobs is not None else 0)
+                ]
+                for t in _admit_threads:
+                    t.start()
                 _settle_worker = threading.Thread(
                     target=_settle_files, args=(_settle_stop,), daemon=True, name="watcher-settle"
                 )
@@ -4190,13 +4257,24 @@ def _watch_folders(paths):
 
 def stop_watching():
     """Stop the process-wide observer and prevent it from restarting."""
-    global _observer, _watcher_stopped, _settle_worker
+    global _observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
     with _watcher_lock:
         _watcher_stopped = True
         observer = _observer
         worker = _settle_worker
+        jobs, admit_threads = _admit_jobs, _admit_threads
         try:
             _settle_stop.set()
+            if jobs is not None:
+                # Drop files not yet checked, then tell each admit thread to exit. One still
+                # probing a file finishes in the background; it is a daemon, so exit won't wait.
+                try:
+                    while True:
+                        jobs.get_nowait()
+                except queue.Empty:
+                    pass
+                for _ in admit_threads:
+                    jobs.put(None)
             if observer is not None:
                 _stop_observer_nonblocking(observer)
             if worker is not None:
@@ -4208,6 +4286,10 @@ def stop_watching():
         finally:
             _observer = None
             _settle_worker = None
+            _admit_jobs = None
+            _admit_threads = []
+            with _admitting_lock:
+                _admitting.clear()
             with _settling_lock:
                 _settling.clear()
             _watched_roots.clear()
