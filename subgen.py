@@ -280,16 +280,25 @@ AUDIO_EXTENSIONS = (
     ".amr", ".vox", ".tak", ".spx", ".m4b", ".mka"
 )
 
+def _startup_jobs():
+    if monitor and transcribe_folders:
+        # Watch first, on its own thread: watchdog's baseline snapshot of a large share can take
+        # minutes, and it should overlap the queue restore and the scan instead of following them.
+        # A file that lands after the scan has passed its folder is then reported by the watcher,
+        # unless it arrived before the watcher's first snapshot reached that folder (a much shorter
+        # window than before). Files reported by both are dropped by the queue's dedupe.
+        threading.Thread(target=_watch_folders, args=(transcribe_folders.split("|"),), daemon=True,
+                         name="watcher-start").start()
+    restore_queue()  # jobs left over from the last run go first
+    if transcribe_folders:
+        if skip_startup_scan:
+            logging.info("SKIP_STARTUP_SCAN is enabled — skipping the startup scan of existing files.")
+        else:
+            transcribe_existing(transcribe_folders)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    def startup_jobs():
-        restore_queue()  # jobs left over from the last run go first
-        if transcribe_folders:
-            if skip_startup_scan:
-                logging.info("SKIP_STARTUP_SCAN is enabled — skipping the startup scan of existing files.")
-            else:
-                transcribe_existing(transcribe_folders)
-    threading.Thread(target=startup_jobs, daemon=True).start()
+    threading.Thread(target=_startup_jobs, daemon=True).start()
     try:
         yield
     finally:
