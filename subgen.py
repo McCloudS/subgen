@@ -4145,8 +4145,10 @@ def _settle_files(stop_event):
         for file_path, (last_event, size_at_event, first_seen, changes) in pending:
             if stop_event.is_set():
                 return
-            if now - last_event < WATCH_SETTLE_SECONDS:
-                continue
+            # Read every waiting file's size each tick, not only when its window runs out.
+            # Polling can miss a file growing (over Samba, watchdog reported no change for files
+            # that grew after they were first seen), and finding that only at the end of the
+            # window restarts the whole window from then instead of from the change.
             try:
                 try:
                     size = os.path.getsize(file_path)
@@ -4161,6 +4163,8 @@ def _settle_files(stop_event):
                         continue
                     if size != size_at_event:
                         _settling[file_path] = _Settling(time.monotonic(), size, first_seen, changes + 1)
+                        continue
+                    if now - last_event < WATCH_SETTLE_SECONDS:
                         continue
                     jobs = _admit_jobs
                     if jobs is not None:

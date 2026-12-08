@@ -500,3 +500,52 @@ def test_file_changed_while_being_checked_is_checked_again(watcher, monkeypatch,
     release.set()
     _wait_for(lambda: len(seen) == 2, timeout=5)
     assert seen == [100, 200]
+
+
+def test_growth_the_observer_misses_restarts_the_window_from_the_change(
+    watcher, monkeypatch, tmp_path
+):
+    # Over Samba, watchdog reported no change for files that grew after it first saw them, so
+    # only the settle worker's own size check found the growth. That check must run every tick:
+    # if it only ran when the window ran out, the window would restart from then, not from the
+    # moment the file grew.
+    settle = 2.0
+    monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", settle)
+    first_stat = {}
+
+    def stale_stat(path):
+        # Report each media file as it was when first seen, like the share did.
+        if not str(path).endswith(".mkv"):
+            return os.stat(path)
+        return first_stat.setdefault(path, os.stat(path))
+
+    monkeypatch.setattr(
+        subgen,
+        "Observer",
+        lambda timeout: real_polling.PollingObserverVFS(
+            stale_stat, os.scandir, polling_interval=TEST_POLL_SECONDS
+        ),
+    )
+    admitted = []
+    monkeypatch.setattr(
+        subgen,
+        "gen_subtitles_queue",
+        lambda path, *args: admitted.append((time.monotonic(), os.path.getsize(path))) or True,
+    )
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    media = tmp_path / "episode.mkv"
+    media.write_bytes(b"a" * 4096)
+    _wait_for(lambda: str(media) in subgen._settling, timeout=5)
+    time.sleep(settle / 2)
+    with media.open("ab") as f:
+        f.write(b"b" * 4096)
+    grew_at = time.monotonic()
+
+    _wait_for(lambda: admitted, timeout=settle * 4)
+    waited = admitted[0][0] - grew_at
+    assert admitted[0][1] == 8192
+    assert settle - TEST_TICK_SECONDS <= waited < settle + 0.5, (
+        f"queued {waited:.2f}s after the file grew; the window should count from the growth"
+    )
