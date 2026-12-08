@@ -1,4 +1,4 @@
-subgen_version = '2026.12.3'
+subgen_version = '2026.12.4'
 
 """
 ENVIRONMENT VARIABLES DOCUMENTATION
