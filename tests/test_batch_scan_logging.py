@@ -73,3 +73,17 @@ def test_unreadable_folder_warns_via_onerror(tmp_path, caplog):
         summary = transcribe_existing(str(tmp_path))
     assert summary["errors"] == 1
     assert "Permission denied" in caplog.text
+
+
+def test_single_file_is_queued_without_an_error(tmp_path, caplog):
+    """#403: a single-file path used to go through os.walk first, which reported it as an
+    unreadable folder (errors: 1 and a PUID/PGID warning) before the file was queued anyway."""
+    f = tmp_path / "a.mkv"
+    f.touch()
+    with patch.object(subgen, "has_audio", return_value=True), \
+            patch.object(subgen, "gen_subtitles_queue", return_value=True) as queue, caplog.at_level(logging.INFO):
+        summary = transcribe_existing(str(f))
+    assert summary["errors"] == 0
+    assert summary["files_found"] == 1 and summary["queued"] == 1
+    assert queue.call_count == 1
+    assert "PUID/PGID" not in caplog.text

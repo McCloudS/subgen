@@ -4159,19 +4159,20 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
             logging.warning(f"{path} does not exist inside the container. Check your volume mapping and the path you passed.")
             summary["folders"].append({"path": path, "files_found": 0, "queued": 0, "exists": False})
             continue
-        with closing(_walk_with_prefetch(path, _walk_error, workers)) as walk:
-            for root, files in walk:
-                for file in files:
-                    summary["files_found"] += 1
-                    file_path = os.path.join(root, file)
-                    if gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate, forceLanguage):
-                        summary["queued"] += 1
-        # if the path specified was actually a single file and not a folder, process it
         if os.path.isfile(path):
+            # a single file: os.walk would report it as an unreadable folder ("Not a directory", #403)
             summary["files_found"] += 1
             if has_audio(path):
                 if gen_subtitles_queue(path_mapping(path), transcribe_or_translate, forceLanguage):
                     summary["queued"] += 1
+        else:
+            with closing(_walk_with_prefetch(path, _walk_error, workers)) as walk:
+                for root, files in walk:
+                    for file in files:
+                        summary["files_found"] += 1
+                        file_path = os.path.join(root, file)
+                        if gen_subtitles_queue(path_mapping(file_path), transcribe_or_translate, forceLanguage):
+                            summary["queued"] += 1
         found = summary["files_found"] - found_before
         queued = summary["queued"] - queued_before
         summary["folders"].append({"path": path, "files_found": found, "queued": queued, "exists": True})
