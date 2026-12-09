@@ -123,6 +123,7 @@ def test_watch_mode_on_local_folder(watcher, real_admission, monkeypatch, tmp_pa
     "mount_case, backend, reason",
     [("root", "polling", "cifs"), ("submount", "polling", "cifs submount"),
      ("escaped", "events", "ext4"), ("symlink", "events", "ext4"),
+     ("linked", "polling", "symlinked folder"),
      ("missing", "polling", "unknown filesystem")],
 )
 def test_watch_mode_auto_from_mount_table(watcher, monkeypatch, tmp_path, caplog, mount_case, backend, reason):
@@ -143,6 +144,12 @@ def test_watch_mode_auto_from_mount_table(watcher, monkeypatch, tmp_path, caplog
             alias = tmp_path / "alias"
             alias.symlink_to(root, target_is_directory=True)
             root = alias
+    elif mount_case == "linked":
+        if os.name == "nt":
+            pytest.skip("creating directory symlinks may require Windows privileges")
+        mounts = [(tmp_path, "ext4")]
+        (tmp_path / "elsewhere").mkdir()
+        (child / "link").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
     else:
         mounts = []
     if mounts:
@@ -813,3 +820,28 @@ def test_file_created_during_startup_restore_is_admitted(watcher, monkeypatch, t
     finally:
         finish_restore.set()
         jobs.join(timeout=10)
+
+
+def test_auto_mode_polls_a_root_with_a_symlinked_folder_and_sees_files_under_it(
+    watcher, monkeypatch, tmp_path, caplog
+):
+    if os.name == "nt":
+        pytest.skip("creating directory symlinks may require Windows privileges")
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    caplog.set_level(logging.INFO)
+    root = tmp_path / "library"
+    target = tmp_path / "target"
+    root.mkdir()
+    target.mkdir()
+    (root / "link").symlink_to(target, target_is_directory=True)
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4")])
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+
+    subgen._watch_folders((str(root),))
+    assert f"Watching for new files in {root} (polling, symlinked folder)" in caplog.messages
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    (target / "episode.mkv").write_bytes(b"media")
+    _wait_for(lambda: admitted, timeout=5)
+    assert subgen.path_mapping(str(root / "link" / "episode.mkv")) in admitted

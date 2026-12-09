@@ -4132,6 +4132,15 @@ def _within_watch_root(path, root):
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+def _has_symlinked_folder(path):
+    """True if a symlink to a folder exists anywhere under `path`; unreadable folders are skipped."""
+    for folder, dirs, files in os.walk(path):
+        if any(os.path.islink(os.path.join(folder, name)) and os.path.isdir(os.path.join(folder, name))
+               for name in dirs + files):
+            return True
+    return False
+
+
 def _watch_backend(path, mode, mounts):
     if mode != "auto":
         return mode == "events", f"WATCH_MODE={mode}"
@@ -4144,6 +4153,9 @@ def _watch_backend(path, mode, mounts):
     for point, kind in mounts.items():
         if kind not in _LOCAL_FILESYSTEMS and point != real_path and _within_watch_root(point, real_path):
             return False, f"{kind} submount"
+    # The polling observer follows symlinked folders but recursive inotify does not.
+    if _has_symlinked_folder(path):
+        return False, "symlinked folder"
     return True, fs_type
 
 
