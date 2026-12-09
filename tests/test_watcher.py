@@ -845,3 +845,47 @@ def test_auto_mode_polls_a_root_with_a_symlinked_folder_and_sees_files_under_it(
     (target / "episode.mkv").write_bytes(b"media")
     _wait_for(lambda: admitted, timeout=5)
     assert subgen.path_mapping(str(root / "link" / "episode.mkv")) in admitted
+
+
+@pytest.mark.parametrize(
+    "limit, backend, reason",
+    [(8, "polling", "too many folders for the inotify watch limit"), (100000, "events", "ext4")],
+)
+def test_auto_mode_checks_folder_count_against_the_inotify_limit(
+    watcher, monkeypatch, tmp_path, caplog, limit, backend, reason
+):
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    caplog.set_level(logging.INFO)
+    root = tmp_path / "library"
+    for i in range(6):
+        (root / f"season {i}").mkdir(parents=True)
+    limit_file = tmp_path / "max_user_watches"
+    limit_file.write_text(f"{limit}\n")
+    monkeypatch.setattr(subgen, "_INOTIFY_LIMIT_FILE", limit_file)
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4")])
+
+    subgen._watch_folders((str(root),))
+
+    assert f"Watching for new files in {root} ({backend}, {reason})" in caplog.messages
+    assert ("fs.inotify.max_user_watches=8" in caplog.text) == (backend == "polling")
+    observer = subgen._event_observer if backend == "events" else subgen._observer
+    assert observer.is_alive()
+
+
+def test_event_watched_roots_share_the_inotify_limit(watcher, monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    caplog.set_level(logging.INFO)
+    roots = [tmp_path / "one", tmp_path / "two"]
+    for root in roots:
+        for i in range(3):
+            (root / f"season {i}").mkdir(parents=True)
+    limit_file = tmp_path / "max_user_watches"
+    limit_file.write_text("12\n")  # half is 6; each root has 4 folders
+    monkeypatch.setattr(subgen, "_INOTIFY_LIMIT_FILE", limit_file)
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4")])
+
+    subgen._watch_folders(tuple(str(root) for root in roots))
+
+    assert f"Watching for new files in {roots[0]} (events, ext4)" in caplog.messages
+    assert f"Watching for new files in {roots[1]} (polling, too many folders for the inotify watch limit)" \
+        in caplog.messages

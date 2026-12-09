@@ -4099,6 +4099,8 @@ _watcher_start_lock = threading.Lock()
 _watcher_stopped = False
 WATCH_POLL_SECONDS = 1.0
 _MOUNTS_FILE = "/proc/self/mounts"
+_INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
+_inotify_folders = 0  # folders of the roots already chosen for events; reset by stop_watching()
 # Use events only on known local filesystems. Other mounts can miss remote changes.
 _LOCAL_FILESYSTEMS = frozenset({
     "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "bcachefs", "tmpfs",
@@ -4132,16 +4134,32 @@ def _within_watch_root(path, root):
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def _has_symlinked_folder(path):
-    """True if a symlink to a folder exists anywhere under `path`; unreadable folders are skipped."""
+def _scan_tree(path, max_folders):
+    """Walk `path` without following links. Returns (has a symlinked folder, folders counted).
+
+    Stops at the first symlinked folder or once more than `max_folders` folders are seen;
+    unreadable folders are skipped."""
+    folders = 0
     for folder, dirs, files in os.walk(path):
-        if any(os.path.islink(os.path.join(folder, name)) and os.path.isdir(os.path.join(folder, name))
-               for name in dirs + files):
-            return True
-    return False
+        folders += 1
+        # os.walk lists a symlinked folder in dirs (and doesn't descend into it).
+        if any(os.path.islink(os.path.join(folder, name)) for name in dirs):
+            return True, folders
+        if folders > max_folders:
+            break
+    return False, folders
+
+
+def _inotify_watch_limit():
+    try:
+        with open(_INOTIFY_LIMIT_FILE) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
 
 
 def _watch_backend(path, mode, mounts):
+    global _inotify_folders
     if mode != "auto":
         return mode == "events", f"WATCH_MODE={mode}"
     real_path = os.path.realpath(path)
@@ -4154,8 +4172,17 @@ def _watch_backend(path, mode, mounts):
         if kind not in _LOCAL_FILESYSTEMS and point != real_path and _within_watch_root(point, real_path):
             return False, f"{kind} submount"
     # The polling observer follows symlinked folders but recursive inotify does not.
-    if _has_symlinked_folder(path):
+    # watchdog also skips folders silently once the inotify watch limit is reached, so keep
+    # a tree on polling when it would use over half the limit (roots share one limit).
+    limit = _inotify_watch_limit()
+    symlinked, folders = _scan_tree(path, limit // 2 - _inotify_folders if limit else float("inf"))
+    if symlinked:
         return False, "symlinked folder"
+    if limit and _inotify_folders + folders > limit // 2:
+        logging.warning(f"{path} has too many folders for fs.inotify.max_user_watches={limit}, polling it. "
+                        f"Raise fs.inotify.max_user_watches to watch it with events.")
+        return False, "too many folders for the inotify watch limit"
+    _inotify_folders += folders
     return True, fs_type
 
 
@@ -4338,10 +4365,11 @@ def _schedule_watch(path, use_events):
             if not stopped:
                 if scheduled:
                     _watched_roots.add(path)
-                elif created and use_events:
-                    _event_observer = None
                 elif created:
-                    _observer = None
+                    if _event_observer is observer:
+                        _event_observer = None
+                    if _observer is observer:
+                        _observer = None
         if stopped or (created and not scheduled):
             _stop_observer_nonblocking(observer)
     return not stopped
@@ -4403,6 +4431,7 @@ def _watch_folders(paths):
 def stop_watching():
     """Stop the process-wide observers and prevent them from restarting."""
     global _observer, _event_observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
+    global _inotify_folders
     with _watcher_lock:
         _watcher_stopped = True
         observers = (_observer, _event_observer)
@@ -4413,6 +4442,7 @@ def stop_watching():
         _admit_jobs = None
         _admit_threads = []
         _watched_roots.clear()
+        _inotify_folders = 0
         _settle_stop.set()
     try:
         if jobs is not None:
