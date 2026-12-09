@@ -4174,6 +4174,7 @@ def _watch_backend(path, mode, mounts):
     # The polling observer follows symlinked folders but recursive inotify does not.
     # watchdog also skips folders silently once the inotify watch limit is reached, so keep
     # a tree on polling when it would use over half the limit (roots share one limit).
+    # This is checked only here; folders added past the limit later are not detected.
     limit = _inotify_watch_limit()
     symlinked, folders = _scan_tree(path, limit // 2 - _inotify_folders if limit else float("inf"))
     if symlinked:
