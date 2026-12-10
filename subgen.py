@@ -88,7 +88,14 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import StreamingResponse
-from watchdog.events import FileSystemEventHandler
+from watchdog.events import (
+    FileCreatedEvent,
+    FileDeletedEvent,
+    FileModifiedEvent,
+    FileMovedEvent,
+    FileSystemEventHandler,
+)
+from watchdog.observers import Observer as EventObserver
 from watchdog.observers.polling import PollingObserver as Observer
 
 from language_code import LanguageCode
@@ -4058,6 +4065,8 @@ class NewFileHandler(FileSystemEventHandler):
             return
         now = time.monotonic()
         with _settling_lock:
+            if _watcher_stopped:
+                return
             previous = _settling.get(file_path)
             if previous is None:
                 _settling[file_path] = _Settling(now, size, now, 0)
@@ -4083,11 +4092,100 @@ class NewFileHandler(FileSystemEventHandler):
 
 
 _observer = None
+_event_observer = None
 _watched_roots = set()
 _watcher_lock = threading.Lock()
 _watcher_start_lock = threading.Lock()
 _watcher_stopped = False
 WATCH_POLL_SECONDS = 1.0
+_MOUNTS_FILE = "/proc/self/mounts"
+_INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
+_inotify_folders = 0  # folders of the roots already chosen for events; reset by stop_watching()
+# Use events only on known local filesystems. Other mounts can miss remote changes.
+_LOCAL_FILESYSTEMS = frozenset({
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "bcachefs", "tmpfs",
+})
+
+
+def _watch_mode():
+    value = os.getenv("WATCH_MODE", "auto")
+    mode = value.strip().lower()
+    if mode in ("auto", "events", "poll"):
+        return mode
+    logging.warning(f"Invalid WATCH_MODE={value!r}, using auto")
+    return "auto"
+
+
+def _read_watch_mounts():
+    mounts = {}
+    try:
+        with open(_MOUNTS_FILE, "rb") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 3:
+                    mount = re.sub(rb"\\([0-3][0-7]{2})", lambda m: bytes([int(m[1], 8)]), fields[1])
+                    mounts[os.fsdecode(mount)] = os.fsdecode(fields[2])
+    except OSError:
+        return {}
+    return mounts
+
+
+def _within_watch_root(path, root):
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _scan_tree(path, max_folders):
+    """Walk `path` without following links. Returns (has a symlinked folder, folders counted).
+
+    Stops at the first symlinked folder or once more than `max_folders` folders are seen;
+    unreadable folders are skipped."""
+    folders = 0
+    for folder, dirs, files in os.walk(path):
+        folders += 1
+        # os.walk lists a symlinked folder in dirs (and doesn't descend into it).
+        if any(os.path.islink(os.path.join(folder, name)) for name in dirs):
+            return True, folders
+        if folders > max_folders:
+            break
+    return False, folders
+
+
+def _inotify_watch_limit():
+    try:
+        with open(_INOTIFY_LIMIT_FILE) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def _watch_backend(path, mode, mounts):
+    global _inotify_folders
+    if mode != "auto":
+        return mode == "events", f"WATCH_MODE={mode}"
+    real_path = os.path.realpath(path)
+    mount = max((point for point in mounts if _within_watch_root(real_path, point)),
+                key=len, default=None)
+    fs_type = mounts.get(mount, "unknown filesystem")
+    if fs_type not in _LOCAL_FILESYSTEMS:
+        return False, fs_type
+    for point, kind in mounts.items():
+        if kind not in _LOCAL_FILESYSTEMS and point != real_path and _within_watch_root(point, real_path):
+            return False, f"{kind} submount"
+    # The polling observer follows symlinked folders but recursive inotify does not.
+    # watchdog also skips folders silently once the inotify watch limit is reached, so keep
+    # a tree on polling when it would use over half the limit (roots share one limit).
+    # This is checked only here; folders added past the limit later are not detected.
+    limit = _inotify_watch_limit()
+    symlinked, folders = _scan_tree(path, limit // 2 - _inotify_folders if limit else float("inf"))
+    if symlinked:
+        return False, "symlinked folder"
+    if limit and _inotify_folders + folders > limit // 2:
+        logging.warning(f"{path} has too many folders for fs.inotify.max_user_watches={limit}, polling it. "
+                        f"Raise fs.inotify.max_user_watches to watch it with events.")
+        return False, "too many folders for the inotify watch limit"
+    _inotify_folders += folders
+    return True, fs_type
+
 
 def _watch_settle_seconds(default=15.0):
     """WATCH_SETTLE_SECONDS: how long a file's size must stay unchanged before it is queued."""
@@ -4138,6 +4236,21 @@ def _still_being_written(file_path):
 
 def _admit_settled(file_path, record):
     try:
+        # The job may have waited for a free admit thread while the file grew again.
+        with _settling_lock:
+            if file_path in _settling:
+                return  # a newer event arrived since it settled; that record settles again
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            return  # the file is gone
+        if size != record.size:
+            logging.debug(f"{file_path} changed while waiting to be checked, "
+                          f"waiting another {WATCH_SETTLE_SECONDS:g}s")
+            with _settling_lock:
+                if not _watcher_stopped and file_path not in _settling:
+                    _settling[file_path] = _Settling(time.monotonic(), size, record.first_seen, record.changes + 1)
+            return
         if _still_being_written(file_path):
             logging.debug(f"{file_path} is still locked by the program writing it, "
                           f"waiting another {WATCH_SETTLE_SECONDS:g}s")
@@ -4234,97 +4347,143 @@ def _stop_observer_nonblocking(observer):
         logging.exception("Failed to stop file watcher observer")
 
 
+def _schedule_watch(path, use_events):
+    """Schedule one root while holding _watcher_start_lock."""
+    global _observer, _event_observer
+    with _watcher_lock:
+        if _watcher_stopped:
+            return False
+        observer = _event_observer if use_events else _observer
+        created = observer is None
+        if created:
+            if use_events:
+                observer = _event_observer = EventObserver()
+            else:
+                observer = _observer = Observer(timeout=WATCH_POLL_SECONDS)
+
+    # Reads and closes do not affect file settling.
+    event_filter = [FileCreatedEvent, FileModifiedEvent, FileMovedEvent, FileDeletedEvent] if use_events else None
+    scheduled = False
+    # When schedule() fails on a running observer, watchdog keeps the handler but starts no
+    # emitter for it, so nothing calls it. The root is then polled and never scheduled here again.
+    try:
+        handler = NewFileHandler()
+        if use_events:
+            observer.schedule(handler, path, recursive=True, event_filter=event_filter)
+        else:
+            observer.schedule(handler, path, recursive=True)
+        if created:
+            observer.start()
+        scheduled = True
+    finally:
+        with _watcher_lock:
+            stopped = _watcher_stopped
+            if not stopped:
+                if scheduled:
+                    _watched_roots.add(path)
+                elif created:
+                    if _event_observer is observer:
+                        _event_observer = None
+                    if _observer is observer:
+                        _observer = None
+        if stopped or (created and not scheduled):
+            _stop_observer_nonblocking(observer)
+    return not stopped
+
+
 def _watch_folders(paths):
-    """Start the process-wide observer and add any new folder roots."""
-    global _observer, _settle_worker, _admit_jobs, _admit_threads
+    """Start the needed process-wide observers and add new folder roots."""
+    global _settle_worker, _admit_jobs, _admit_threads
     # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
     # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
     # _watcher_lock is only held for the bookkeeping so stop_watching() never waits on a snapshot.
     with _watcher_start_lock:
-        with _watcher_lock:
-            if _watcher_stopped:
-                return
-            observer = _observer
-            created = observer is None
-            new_roots = []
-            for path in paths:
-                if not os.path.isdir(path):
-                    continue
-                path = os.path.abspath(path)
-                if any(path == root or path.startswith(root.rstrip(os.sep) + os.sep) for root in _watched_roots):
-                    continue
-                if observer is None:
-                    observer = _observer = Observer(timeout=WATCH_POLL_SECONDS)
-                _watched_roots.add(path)
-                new_roots.append(path)
-            if created and observer is not None:
-                _settle_stop.clear()
-                # Files that settle together are checked in parallel, so one slow ffprobe doesn't
-                # hold up the rest. PROBE_WORKERS of 0 or 1 still gets one admit thread.
-                _admit_jobs = queue.Queue()
-                _admit_threads = [
-                    threading.Thread(target=_admit_files, args=(_admit_jobs,), daemon=True,
-                                     name=f"watcher-admit-{i}")
-                    for i in range(max(1, _probe_workers()))
-                ]
-                for t in _admit_threads:
-                    t.start()
-                _settle_worker = threading.Thread(
-                    target=_settle_files, args=(_settle_stop,), daemon=True, name="watcher-settle"
-                )
-                _settle_worker.start()
-        if observer is None:
-            return
-        try:
-            for path in new_roots:
-                observer.schedule(NewFileHandler(), path, recursive=True)
-                logging.info(f"Watching for new files in {path}")
-            if created:
-                observer.start()
-        finally:
+        mode = None
+        for path in paths:
+            if not os.path.isdir(path):
+                continue
+            path = os.path.abspath(path)
             with _watcher_lock:
-                stopped = _watcher_stopped
-            if stopped:
-                _stop_observer_nonblocking(observer)
+                if _watcher_stopped:
+                    return
+                if any(_within_watch_root(path, root) for root in _watched_roots):
+                    continue
+                if _settle_worker is None:
+                    _settle_stop.clear()
+                    # PROBE_WORKERS of 0 or 1 still gets one admit thread.
+                    _admit_jobs = queue.Queue()
+                    _admit_threads = [
+                        threading.Thread(target=_admit_files, args=(_admit_jobs,), daemon=True,
+                                         name=f"watcher-admit-{i}")
+                        for i in range(max(1, _probe_workers()))
+                    ]
+                    for t in _admit_threads:
+                        t.start()
+                    _settle_worker = threading.Thread(
+                        target=_settle_files, args=(_settle_stop,), daemon=True, name="watcher-settle"
+                    )
+                    _settle_worker.start()
+            if mode is None:
+                mode = _watch_mode()
+                mounts = _read_watch_mounts() if mode == "auto" else {}
+            use_events, reason = _watch_backend(path, mode, mounts)
+            if use_events:
+                try:
+                    if not _schedule_watch(path, True):
+                        return
+                except (OSError, RuntimeError) as e:
+                    limit = {errno.ENOSPC: "fs.inotify.max_user_watches",
+                             errno.EMFILE: "fs.inotify.max_user_instances"}.get(getattr(e, "errno", None))
+                    hint = f"Raise {limit} or set" if limit else "Set"
+                    logging.warning(f"Cannot watch {path} with filesystem events: {e}. "
+                                    f"Falling back to polling. {hint} WATCH_MODE=poll to use polling directly.")
+                    use_events, reason = False, "events unavailable"
+            if not use_events and not _schedule_watch(path, False):
+                return
+            backend = "events" if use_events else "polling"
+            logging.info(f"Watching for new files in {path} ({backend}, {reason})")
 
 
 def stop_watching():
-    """Stop the process-wide observer and prevent it from restarting."""
-    global _observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
+    """Stop the process-wide observers and prevent them from restarting."""
+    global _observer, _event_observer, _watcher_stopped, _settle_worker, _admit_jobs, _admit_threads
+    global _inotify_folders
     with _watcher_lock:
         _watcher_stopped = True
-        observer = _observer
+        observers = (_observer, _event_observer)
         worker = _settle_worker
         jobs, admit_threads = _admit_jobs, _admit_threads
-        try:
-            _settle_stop.set()
-            if jobs is not None:
-                # Drop files not yet checked, then tell each admit thread to exit. One still
-                # probing a file finishes in the background; it is a daemon, so exit won't wait.
-                try:
-                    while True:
-                        jobs.get_nowait()
-                except queue.Empty:
-                    pass
-                for _ in admit_threads:
-                    jobs.put(None)
+        _observer = _event_observer = None
+        _settle_worker = None
+        _admit_jobs = None
+        _admit_threads = []
+        _watched_roots.clear()
+        _inotify_folders = 0
+        _settle_stop.set()
+    try:
+        if jobs is not None:
+            # Drop files not yet checked, then tell each admit thread to exit. One still
+            # probing a file finishes in the background; it is a daemon, so exit won't wait.
+            try:
+                while True:
+                    jobs.get_nowait()
+            except queue.Empty:
+                pass
+            for _ in admit_threads:
+                jobs.put(None)
+        for observer in observers:
             if observer is not None:
                 _stop_observer_nonblocking(observer)
-            if worker is not None:
-                worker.join(timeout=1)
-                if worker.is_alive():
-                    logging.debug("File watcher settle worker is still stopping; it exits with the process")
-        except Exception:
-            logging.exception("Failed to stop file watcher settle worker")
-        finally:
-            _observer = None
-            _settle_worker = None
-            _admit_jobs = None
-            _admit_threads = []
-            with _settling_lock:
-                _admitting.clear()
-                _settling.clear()
-            _watched_roots.clear()
+        if worker is not None:
+            worker.join(timeout=1)
+            if worker.is_alive():
+                logging.debug("File watcher settle worker is still stopping; it exits with the process")
+    except Exception:
+        logging.exception("Failed to stop file watcher settle worker")
+    finally:
+        with _settling_lock:
+            _admitting.clear()
+            _settling.clear()
 
 
 def _probe_workers() -> int:

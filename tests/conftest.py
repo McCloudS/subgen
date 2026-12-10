@@ -22,10 +22,6 @@ _MOCKED_MODULES = [
     "torch",
     "av",
     "ffmpeg",
-    "watchdog",
-    "watchdog.observers",
-    "watchdog.observers.polling",
-    "watchdog.events",
     "numpy",
 ]
 
@@ -44,9 +40,3 @@ if isinstance(sys.modules["ffmpeg"], MagicMock):
 
 # Give the version mock a usable string so /status doesn't blow up
 sys.modules["faster_whisper"].__version__ = "1.0.0"
-
-# Ensure watchdog attribute imports work
-# e.g. `from watchdog.observers.polling import PollingObserver as Observer`
-sys.modules["watchdog.observers.polling"].PollingObserver = MagicMock()
-# e.g. `from watchdog.events import FileSystemEventHandler`
-sys.modules["watchdog.events"].FileSystemEventHandler = object
