@@ -658,3 +658,40 @@ def test_file_created_during_startup_restore_is_admitted(watcher, monkeypatch, t
     finally:
         finish_restore.set()
         jobs.join(timeout=10)
+
+
+def test_file_that_grew_while_queued_for_a_check_is_not_admitted_at_its_old_size(
+    watcher, monkeypatch, tmp_path
+):
+    # One admit thread, held by file A. B settles and its job waits behind A, then B grows.
+    monkeypatch.setattr(subgen, "_probe_workers", lambda: 1)
+    release = threading.Event()
+    admitted = []  # (path, size at admission)
+
+    def admission(path, *args):
+        if path.endswith("a.mkv"):
+            release.wait(10)
+        admitted.append((path, os.path.getsize(path)))
+        return True
+
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", admission)
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    a = tmp_path / "a.mkv"
+    b = tmp_path / "b.mkv"
+    try:
+        a.write_bytes(b"a" * 100)
+        _wait_for(lambda: str(a) in subgen._admitting and str(a) not in subgen._settling)
+        b.write_bytes(b"b" * 100)
+        _wait_for(lambda: str(b) in subgen._admitting and str(b) not in subgen._settling)
+
+        with b.open("ab") as f:
+            f.write(b"b" * 100)
+        _wait_for(lambda: str(b) in subgen._settling)
+    finally:
+        release.set()
+
+    _wait_for(lambda: any(p == str(b) for p, _ in admitted), timeout=10)
+    time.sleep(TEST_SETTLE_SECONDS + TEST_POLL_SECONDS * 2 + TEST_TICK_SECONDS * 2)
+    assert [size for p, size in admitted if p == str(b)] == [200]

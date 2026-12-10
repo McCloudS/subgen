@@ -4138,6 +4138,21 @@ def _still_being_written(file_path):
 
 def _admit_settled(file_path, record):
     try:
+        # The job may have waited for a free admit thread while the file grew again.
+        with _settling_lock:
+            if file_path in _settling:
+                return  # a newer event arrived since it settled; that record settles again
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            return  # the file is gone
+        if size != record.size:
+            logging.debug(f"{file_path} changed while waiting to be checked, "
+                          f"waiting another {WATCH_SETTLE_SECONDS:g}s")
+            with _settling_lock:
+                if not _watcher_stopped and file_path not in _settling:
+                    _settling[file_path] = _Settling(time.monotonic(), size, record.first_seen, record.changes + 1)
+            return
         if _still_being_written(file_path):
             logging.debug(f"{file_path} is still locked by the program writing it, "
                           f"waiting another {WATCH_SETTLE_SECONDS:g}s")
