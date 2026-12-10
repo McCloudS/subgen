@@ -12,6 +12,7 @@ import threading
 import time
 
 import pytest
+from watchdog.observers.polling import PollingObserverVFS
 
 
 TEST_SETTLE_SECONDS = 0.4
@@ -34,48 +35,23 @@ def _import_real(name):
         sys.modules.update(saved)
 
 
-def _import_real_watchdog():
-    """Import real watchdog submodules while removing conftest's whole mocked family."""
-    family = [key for key in sys.modules if key == "watchdog" or key.startswith("watchdog.")]
-    saved = {key: sys.modules.pop(key) for key in family}
-    try:
-        return (
-            importlib.import_module("watchdog.observers.polling"),
-            importlib.import_module("watchdog.events"),
-        )
-    except ImportError:
-        return None, None
-    finally:
-        for key in list(sys.modules):
-            if key == "watchdog" or key.startswith("watchdog."):
-                del sys.modules[key]
-        sys.modules.update(saved)
-
-
-real_polling, real_events = _import_real_watchdog()
-if real_polling is None or real_events is None:
-    pytest.skip("watchdog is not importable", allow_module_level=True)
-
 real_ffmpeg = _import_real("ffmpeg")
 
 import subgen  # noqa: E402
 
-
-class _Handler(subgen.NewFileHandler, real_events.FileSystemEventHandler):
-    pass
+_real_gen_subtitles_queue = subgen.gen_subtitles_queue
 
 
 @pytest.fixture
 def watcher(monkeypatch):
     subgen.stop_watching()
     subgen._watcher_stopped = False
-    monkeypatch.setattr(subgen, "Observer", real_polling.PollingObserver)
-    monkeypatch.setattr(subgen, "NewFileHandler", _Handler)
     monkeypatch.setattr(subgen, "WATCH_POLL_SECONDS", TEST_POLL_SECONDS)
     monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", TEST_SETTLE_SECONDS)
     monkeypatch.setattr(subgen, "WATCH_TICK_SECONDS", TEST_TICK_SECONDS)
     monkeypatch.setattr(subgen, "monitor", True)
     monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda *args, **kwargs: False)
+    monkeypatch.setenv("WATCH_MODE", "poll")
     yield
     subgen.stop_watching()
     subgen._watcher_stopped = False
@@ -88,6 +64,192 @@ def _wait_for(predicate, timeout=5):
             return
         time.sleep(0.02)
     assert predicate(), "condition was not met before timeout"
+
+
+@pytest.fixture(scope="module")
+def media_bytes():
+    if real_ffmpeg is None or not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("real ffmpeg-python and ffmpeg/ffprobe are required")
+    return subprocess.check_output(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=0.1", "-c:a", "pcm_s16le",
+         "-metadata:s:a:0", "language=eng", "-f", "matroska", "pipe:1"],
+    )
+
+
+@pytest.fixture
+def real_admission(monkeypatch, caplog):
+    monkeypatch.setattr(subgen, "ffmpeg", real_ffmpeg)
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", _real_gen_subtitles_queue)
+    monkeypatch.setattr(subgen, "clear_vram_on_complete", False)
+    caplog.set_level(logging.INFO)
+    yield
+    _wait_for(subgen.task_queue.is_idle)
+
+
+def _set_watch_mounts(monkeypatch, tmp_path, mounts):
+    mounts_file = tmp_path / "mounts"
+    escaped_mounts = [(str(path).replace(" ", r"\040"), kind) for path, kind in mounts]
+    mounts_file.write_text("".join(f"device {path} {kind} rw 0 0\n" for path, kind in escaped_mounts))
+    monkeypatch.setattr(subgen, "_MOUNTS_FILE", mounts_file)
+
+
+@pytest.mark.parametrize("mode", [None, "poll", "invalid"], ids=["auto", "poll", "invalid"])
+def test_watch_mode_on_local_folder(watcher, real_admission, monkeypatch, tmp_path, caplog, media_bytes, mode):
+    if mode is None:
+        monkeypatch.delenv("WATCH_MODE")
+    else:
+        monkeypatch.setenv("WATCH_MODE", mode)
+    if mode != "poll" and sys.platform != "linux":
+        pytest.skip("auto uses the Linux mount table")
+
+    subgen._watch_folders((str(tmp_path),))
+    if mode == "poll":
+        assert subgen._observer.is_alive()
+        assert subgen._event_observer is None
+        assert f"Watching for new files in {tmp_path} (polling, WATCH_MODE=poll)" in caplog.messages
+    else:
+        assert subgen._event_observer.is_alive()
+        assert subgen._observer is None
+        assert f"Watching for new files in {tmp_path} (events, " in caplog.text
+    if mode == "invalid":
+        assert "Invalid WATCH_MODE='invalid', using auto" in caplog.messages
+
+    media = tmp_path / "episode.mkv"
+    media.write_bytes(media_bytes)
+    _wait_for(lambda: f"File: {media} was added" in caplog.messages)
+
+
+@pytest.mark.parametrize(
+    "mount_case, backend, reason",
+    [("root", "polling", "cifs"), ("submount", "polling", "cifs submount"),
+     ("escaped", "events", "ext4"), ("symlink", "events", "ext4"),
+     ("linked", "polling", "symlinked folder"),
+     ("missing", "polling", "unknown filesystem")],
+)
+def test_watch_mode_auto_from_mount_table(watcher, monkeypatch, tmp_path, caplog, mount_case, backend, reason):
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    caplog.set_level(logging.INFO)
+    root = tmp_path / "media library"
+    child = root / "season"
+    child.mkdir(parents=True)
+    if mount_case == "root":
+        mounts = [(tmp_path, "ext4"), (root, "cifs")]
+    elif mount_case == "submount":
+        mounts = [(tmp_path, "ext4"), (child, "cifs")]
+    elif mount_case in ("escaped", "symlink"):
+        mounts = [(tmp_path, "cifs"), (root, "ext4"), (tmp_path / "media library other", "cifs")]
+        if mount_case == "symlink":
+            if os.name == "nt":
+                pytest.skip("creating directory symlinks may require Windows privileges")
+            alias = tmp_path / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            root = alias
+    elif mount_case == "linked":
+        if os.name == "nt":
+            pytest.skip("creating directory symlinks may require Windows privileges")
+        mounts = [(tmp_path, "ext4")]
+        (tmp_path / "elsewhere").mkdir()
+        (child / "link").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    else:
+        mounts = []
+    if mounts:
+        _set_watch_mounts(monkeypatch, tmp_path, mounts)
+    else:
+        monkeypatch.setattr(subgen, "_MOUNTS_FILE", tmp_path / "missing")
+
+    subgen._watch_folders((str(root),))
+
+    assert f"Watching for new files in {root} ({backend}, {reason})" in caplog.messages
+    observer = subgen._event_observer if backend == "events" else subgen._observer
+    assert observer.is_alive()
+    assert len(observer.emitters) == 1
+
+
+@pytest.mark.parametrize("already_watching", [False, True], ids=["new-observer", "running-observer"])
+def test_watch_events_schedule_failure_falls_back(
+    watcher, real_admission, monkeypatch, tmp_path, caplog, media_bytes, already_watching
+):
+    monkeypatch.setenv("WATCH_MODE", "events")
+    root = tmp_path / "library"
+    root.mkdir()
+    if already_watching:
+        other = tmp_path / "other"
+        other.mkdir()
+        subgen._watch_folders((str(other),))
+    observer = subgen._event_observer
+
+    # The kernel refuses new inotify watches when an emitter starts: in start() for a new
+    # observer, in schedule() for one that is already running.
+    def fail_start(self):
+        raise OSError(errno.ENOSPC, "inotify watch limit reached")
+
+    inotify = pytest.importorskip("watchdog.observers.inotify")
+    monkeypatch.setattr(inotify.InotifyEmitter, "on_thread_start", fail_start)
+    subgen._watch_folders((str(root),))
+
+    assert subgen._event_observer is observer
+    if observer is not None:
+        assert observer.is_alive()
+        assert {emitter.watch.path for emitter in observer.emitters} == {str(other)}
+    assert subgen._observer.is_alive()
+    assert "inotify watch limit reached" in caplog.text
+    assert "Raise fs.inotify.max_user_watches or set WATCH_MODE=poll" in caplog.text
+    assert f"Watching for new files in {root} (polling, events unavailable)" in caplog.messages
+
+    media = root / "episode.mkv"
+    media.write_bytes(media_bytes)
+    _wait_for(lambda: f"File: {media} was added" in caplog.messages)
+
+
+def test_watch_stop_both_observers(watcher, monkeypatch, tmp_path):
+    baseline = set(threading.enumerate())
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    child = remote / "season"
+    child.mkdir(parents=True)
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4"), (remote, "cifs")])
+
+    subgen._watch_folders((str(local),))
+    worker, admit_threads = subgen._settle_worker, subgen._admit_threads
+    subgen._watch_folders((str(remote),))
+    monkeypatch.setenv("WATCH_MODE", "events")
+    subgen._watch_folders((str(child),))
+
+    assert subgen._watched_roots == {str(local), str(remote)}
+    assert subgen._settle_worker is worker
+    assert subgen._admit_threads is admit_threads
+    for observer in (subgen._event_observer, subgen._observer):
+        assert observer.is_alive()
+        assert len(observer.emitters) == 1
+
+    subgen.stop_watching()
+    subgen._watch_folders((str(local), str(remote)))
+
+    _wait_for(lambda: not (set(threading.enumerate()) - baseline))
+    assert subgen._observer is subgen._event_observer is None
+    assert not subgen._watched_roots
+
+
+def test_watch_events_admit_rsync_rename_once(watcher, real_admission, monkeypatch, tmp_path, caplog, media_bytes):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("WATCH_MODE", "events")
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "cifs")])
+    subgen._watch_folders((str(tmp_path),))
+    assert subgen._event_observer.is_alive()
+    assert subgen._observer is None
+    assert f"Watching for new files in {tmp_path} (events, WATCH_MODE=events)" in caplog.messages
+
+    source = tmp_path / ".episode.mkv.Xy12"
+    destination = tmp_path / "episode.mkv"
+    source.write_bytes(media_bytes)
+    source.rename(destination)
+
+    added = f"File: {destination} was added"
+    _wait_for(lambda: added in caplog.messages)
+    time.sleep(TEST_SETTLE_SECONDS + TEST_TICK_SECONDS * 2)
+    assert caplog.messages.count(added) == 1
+    assert sum(message.startswith(f"Settled {destination} after ") for message in caplog.messages) == 1
 
 
 def test_repeated_scans_and_nested_path_keep_one_watch(watcher, tmp_path):
@@ -149,9 +311,9 @@ def test_lifespan_exit_stops_observer(watcher, monkeypatch, tmp_path):
 
     async def run():
         async with subgen.lifespan(subgen.app):
-            _wait_for(lambda: subgen._observer is not None and subgen._observer.is_alive())
+            _wait_for(lambda: str(tmp_path) in subgen._watched_roots)
             observer = subgen._observer
-            assert subgen._watched_roots == {str(tmp_path)}
+            assert observer.is_alive()
         return observer
 
     observer = asyncio.run(run())
@@ -199,7 +361,7 @@ def test_stop_watching_does_not_wait_for_slow_first_snapshot(watcher, monkeypatc
             return list(entries)
 
     def make_observer(timeout):
-        return real_polling.PollingObserverVFS(os.stat, slow_listdir, polling_interval=timeout)
+        return PollingObserverVFS(os.stat, slow_listdir, polling_interval=timeout)
 
     monkeypatch.setattr(subgen, "Observer", make_observer)
 
@@ -329,7 +491,7 @@ def test_concurrent_growing_files_settle_once_and_callbacks_return_quickly(
         lambda path, *args: admitted.append((path, (tmp_path / path).stat().st_size)) or True,
     )
 
-    class _TimedHandler(_Handler):
+    class _TimedHandler(subgen.NewFileHandler):
         def _measure(self, callback, event):
             started = time.monotonic()
             try:
@@ -523,7 +685,7 @@ def test_growth_the_observer_misses_restarts_the_window_from_the_change(
     monkeypatch.setattr(
         subgen,
         "Observer",
-        lambda timeout: real_polling.PollingObserverVFS(
+        lambda timeout: PollingObserverVFS(
             stale_stat, os.scandir, polling_interval=TEST_POLL_SECONDS
         ),
     )
@@ -613,8 +775,8 @@ def test_startup_jobs_watch_with_startup_scan_skipped(watcher, monkeypatch, tmp_
     monkeypatch.setattr(subgen, "restore_queue", lambda: 0)
 
     subgen._startup_jobs()
-    _wait_for(lambda: subgen._observer is not None and subgen._observer.is_alive())
-    assert subgen._watched_roots == {str(tmp_path)}
+    _wait_for(lambda: str(tmp_path) in subgen._watched_roots)
+    assert subgen._observer.is_alive()
     time.sleep(subgen.WATCH_POLL_SECONDS * 2)
 
     media = tmp_path / "episode.mkv"
@@ -644,8 +806,8 @@ def test_file_created_during_startup_restore_is_admitted(watcher, monkeypatch, t
     try:
         assert restoring.wait(5)
         # The restore (and so the scan after it) has not finished, yet the folder is already watched.
-        _wait_for(lambda: subgen._observer is not None and subgen._observer.is_alive())
-        assert subgen._watched_roots == {str(tmp_path)}
+        _wait_for(lambda: str(tmp_path) in subgen._watched_roots)
+        assert subgen._observer.is_alive()
         assert jobs.is_alive()
         time.sleep(subgen.WATCH_POLL_SECONDS * 2)
 
@@ -695,3 +857,72 @@ def test_file_that_grew_while_queued_for_a_check_is_not_admitted_at_its_old_size
     _wait_for(lambda: any(p == str(b) for p, _ in admitted), timeout=10)
     time.sleep(TEST_SETTLE_SECONDS + TEST_POLL_SECONDS * 2 + TEST_TICK_SECONDS * 2)
     assert [size for p, size in admitted if p == str(b)] == [200]
+
+
+def test_auto_mode_polls_a_root_with_a_symlinked_folder_and_sees_files_under_it(
+    watcher, monkeypatch, tmp_path, caplog
+):
+    if os.name == "nt":
+        pytest.skip("creating directory symlinks may require Windows privileges")
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    caplog.set_level(logging.INFO)
+    root = tmp_path / "library"
+    target = tmp_path / "target"
+    root.mkdir()
+    target.mkdir()
+    (root / "link").symlink_to(target, target_is_directory=True)
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4")])
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+
+    subgen._watch_folders((str(root),))
+    assert f"Watching for new files in {root} (polling, symlinked folder)" in caplog.messages
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    (target / "episode.mkv").write_bytes(b"media")
+    _wait_for(lambda: admitted, timeout=5)
+    assert subgen.path_mapping(str(root / "link" / "episode.mkv")) in admitted
+
+
+@pytest.mark.parametrize(
+    "limit, backend, reason",
+    [(8, "polling", "too many folders for the inotify watch limit"), (100000, "events", "ext4")],
+)
+def test_auto_mode_checks_folder_count_against_the_inotify_limit(
+    watcher, monkeypatch, tmp_path, caplog, limit, backend, reason
+):
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    caplog.set_level(logging.INFO)
+    root = tmp_path / "library"
+    for i in range(6):
+        (root / f"season {i}").mkdir(parents=True)
+    limit_file = tmp_path / "max_user_watches"
+    limit_file.write_text(f"{limit}\n")
+    monkeypatch.setattr(subgen, "_INOTIFY_LIMIT_FILE", limit_file)
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4")])
+
+    subgen._watch_folders((str(root),))
+
+    assert f"Watching for new files in {root} ({backend}, {reason})" in caplog.messages
+    assert ("fs.inotify.max_user_watches=8" in caplog.text) == (backend == "polling")
+    observer = subgen._event_observer if backend == "events" else subgen._observer
+    assert observer.is_alive()
+
+
+def test_event_watched_roots_share_the_inotify_limit(watcher, monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    caplog.set_level(logging.INFO)
+    roots = [tmp_path / "one", tmp_path / "two"]
+    for root in roots:
+        for i in range(3):
+            (root / f"season {i}").mkdir(parents=True)
+    limit_file = tmp_path / "max_user_watches"
+    limit_file.write_text("12\n")  # half is 6; each root has 4 folders
+    monkeypatch.setattr(subgen, "_INOTIFY_LIMIT_FILE", limit_file)
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4")])
+
+    subgen._watch_folders(tuple(str(root) for root in roots))
+
+    assert f"Watching for new files in {roots[0]} (events, ext4)" in caplog.messages
+    assert f"Watching for new files in {roots[1]} (polling, too many folders for the inotify watch limit)" \
+        in caplog.messages
