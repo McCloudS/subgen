@@ -206,14 +206,14 @@ Each tag also has a version-pinned copy (e.g. `:2026.11.5-cuda`). Development bu
 A standalone install transcribes with faster-whisper. To use whisper.cpp instead (for example on an AMD or Intel GPU), build or install `whisper-cli` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and put it on your `PATH` or set `WHISPER_CLI_PATH`; subgen then picks it automatically (see `TRANSCRIBE_BACKEND`).
 
 ### 3. Unraid
-Search for **subgen** in the **Apps** tab (Community Applications) and install it. The template is [`subgen.xml`](subgen.xml) in this repository: pick a Whisper model from the dropdown (or set **Custom Model File** for your own GGML file), map your media folder, and keep `--gpus all` in **Extra Parameters** for NVIDIA. For an Intel or AMD GPU, change the repository to `mccloud/subgen:vulkan` and replace `--gpus all` with `--device /dev/dri`; with no GPU, use `mccloud/subgen:cpu` and remove `--gpus all`.
+Search for **subgen** in the **Apps** tab (Community Applications) and install it. That listing is maintained by catduckgnaf in [catduck's Unraid templates](https://github.com/catduckgnaf/catduck-unraid-templates), not by this project, so it may lag behind new settings; check this README for the current variables. It's kept in sync with [`subgen.xml`](subgen.xml) in this repository. When installing, use the `latest` image with `--gpus all` in **Extra Parameters** for NVIDIA; `vulkan` with `--device /dev/dri` instead for an Intel or AMD GPU; or `cpu` without `--gpus all` for no GPU.
 
-If subgen doesn't show up in Apps, add the template yourself. Open the Unraid terminal (the `>_` icon at the top right) and run:
+If subgen doesn't show up in Apps, add this repository's template yourself. Open the Unraid terminal (the `>_` icon at the top right) and run:
 ```sh
 f=/boot/config/plugins/dockerMan/templates-user/my-subgen.xml
 [ -e "$f" ] && echo "You already have a subgen template ($f); rename or remove it first." || wget -qO "$f" https://raw.githubusercontent.com/McCloudS/subgen/main/subgen.xml
 ```
-Then go to **Docker**, **Add Container**, and pick **subgen** under **User templates** in the **Template** list. (The check stops it from overwriting the settings of a subgen container you already have.) For pictures and the fully manual steps, see [this discussion thread](https://github.com/McCloudS/subgen/discussions/137). Thanks to catduckgnaf for the template improvements.
+Then go to **Docker**, **Add Container**, and pick **subgen** under **User templates** in the **Template** list. (The check stops it from overwriting the settings of a subgen container you already have.) For pictures and the fully manual steps, see [this discussion thread](https://github.com/McCloudS/subgen/discussions/137).
 
 ---
 

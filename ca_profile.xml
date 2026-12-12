@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<CommunityApplications>
-  <Profile>subgen generates subtitles (.srt) for your Plex, Jellyfin and Emby media with Whisper (whisper.cpp), and works as a Whisper provider for Bazarr. NVIDIA, Intel or AMD GPUs, or CPU only. Report problems and ask questions in GitHub issues.</Profile>
-  <Icon>https://raw.githubusercontent.com/McCloudS/subgen/main/icon.png</Icon>
-  <WebPage>https://github.com/McCloudS/subgen</WebPage>
-</CommunityApplications>
