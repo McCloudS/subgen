@@ -9,6 +9,8 @@
 <details>
 <summary><strong>Updates:</strong></summary>
 
+12 Dec 2026: [mermeow](#mermeow) can now translate subtitles into any language through Bazarr's OpenAI-compatible translator (Bazarr development builds), not just into English.
+
 6 Dec 2026: New `SPEECH_CHECK` (default `True`) turns off just the speech check: lines Whisper was unsure of, with no speech detected under them, are kept instead of dropped. The speech check can drop real dialogue that Silero doesn't hear, mostly whispering and short exclamations over noise; set `SPEECH_CHECK=False` if you'd rather fix a bad line than lose a real one. Loop and invented-credit removal stay on. With `DEBUG=True` every dropped line is logged with its time and text.
 
 29 Nov 2026: Stronger hallucination filtering with whisper.cpp: a speech check (Silero, after transcription), a check for passages that repeat themselves, and more invented credits. Each job now logs a short quality summary and warns when a result looks wrong. Queued files now survive a restart (`QUEUE_FILE`).
@@ -121,6 +123,7 @@ Don't have the hardware to run Whisper yourself, or don't want another container
 * **Then pay for what you need:** monthly plans from $3 (36 hours a month) or one-time packs that never expire, both through GitHub Sponsors. Big backlog? A one-time pack is unlocked all at once.
 * **Supports Subgen:** every sponsorship helps fund the time I put into this project.
 * **Same Bazarr setup:** the same Whisper provider settings as Subgen, with your mermeow URL as the endpoint, so switching between the two is just changing that one field.
+* **Translate into any language:** Whisper only translates into English. With Bazarr's OpenAI-compatible translator (Settings → Providers → Translating, in Bazarr's development builds), mermeow also translates subtitles into Spanish, German, Japanese, Korean and other languages: use your mermeow URL with `/v1` on the end as the API base URL. It's charged at 0.6 seconds of your time per line, about 6 minutes for a typical episode. In my tests it beat Google Translate, most clearly in Chinese, Japanese and Korean.
 
 mermeow only works through Bazarr (no Plex, Jellyfin, Emby or Tautulli webhooks). Only the audio Bazarr sends is uploaded, and it's deleted when the job finishes. Subgen itself stays free and open source, and running it on your own hardware is still the main way to use it.
 
