@@ -208,7 +208,12 @@ A standalone install transcribes with faster-whisper. To use whisper.cpp instead
 ### 3. Unraid
 Search for **subgen** in the **Apps** tab (Community Applications) and install it. The template is [`subgen.xml`](subgen.xml) in this repository: pick a Whisper model from the dropdown (or set **Custom Model File** for your own GGML file), map your media folder, and keep `--gpus all` in **Extra Parameters** for NVIDIA. For an Intel or AMD GPU, change the repository to `mccloud/subgen:vulkan` and replace `--gpus all` with `--device /dev/dri`; with no GPU, use `mccloud/subgen:cpu` and remove `--gpus all`.
 
-If subgen doesn't show up in Apps, see [this discussion thread](https://github.com/McCloudS/subgen/discussions/137) for manual steps. Thanks to catduckgnaf for the template improvements.
+If subgen doesn't show up in Apps, add the template yourself. Open the Unraid terminal (the `>_` icon at the top right) and run:
+```sh
+f=/boot/config/plugins/dockerMan/templates-user/my-subgen.xml
+[ -e "$f" ] && echo "You already have a subgen template ($f); rename or remove it first." || wget -qO "$f" https://raw.githubusercontent.com/McCloudS/subgen/main/subgen.xml
+```
+Then go to **Docker**, **Add Container**, and pick **subgen** under **User templates** in the **Template** list. (The check stops it from overwriting the settings of a subgen container you already have.) For pictures and the fully manual steps, see [this discussion thread](https://github.com/McCloudS/subgen/discussions/137). Thanks to catduckgnaf for the template improvements.
 
 ---
 
