@@ -206,7 +206,9 @@ Each tag also has a version-pinned copy (e.g. `:2026.11.5-cuda`). Development bu
 A standalone install transcribes with faster-whisper. To use whisper.cpp instead (for example on an AMD or Intel GPU), build or install `whisper-cli` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and put it on your `PATH` or set `WHISPER_CLI_PATH`; subgen then picks it automatically (see `TRANSCRIBE_BACKEND`).
 
 ### 3. Unraid
-While Unraid doesn't have an app or template for quick install, with minor manual work, you can easily install it. See [this discussion thread](https://github.com/McCloudS/subgen/discussions/137) for pictures and steps.
+A ready-made Unraid template is available from the [catduck templates repository](https://github.com/catduckgnaf/catduck-unraid-templates). In Unraid, open **Apps**, then **Settings**, and add `https://github.com/catduckgnaf/catduck-unraid-templates` under **Use DockerHub / Custom repositories**, then search for **Subgen** in **Apps**. The [template](https://github.com/catduckgnaf/catduck-unraid-templates/blob/main/templates/subgen.xml) has a dropdown of every supported Whisper model, a **Custom Model File** option for your own GGML file, and the Subgen logo. It is based on this repository's `subgen.xml`.
+
+For manual steps instead, see [this discussion thread](https://github.com/McCloudS/subgen/discussions/137) for pictures and steps.
 
 ---
 
