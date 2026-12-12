@@ -1,6 +1,6 @@
 # Subgen
 
-[![Donate](https://img.shields.io/badge/Donate-PayPal-green.svg)](https://www.paypal.com/donate/?hosted_button_id=SU4QQP6LH5PF6)
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub-ea4aaa.svg)](https://github.com/sponsors/McCloudS) [![Donate](https://img.shields.io/badge/Donate-PayPal-green.svg)](https://www.paypal.com/donate/?hosted_button_id=SU4QQP6LH5PF6) [![mermeow](https://img.shields.io/badge/Hosted-mermeow-7b5cff.svg)](https://mermeow.com)
 <img src="icon.svg" width="200" alt="Subgen">
 
 > [!TIP]
@@ -117,8 +117,10 @@ Don't have the hardware to run Whisper yourself, or don't want another container
 
 * **Nothing to install:** paste your personal mermeow URL into Bazarr's Whisper provider and you're done.
 * **Fast:** Whisper large-v3-turbo runs in the cloud. An hour of audio is usually transcribed in about 20 seconds; most of the wait is Bazarr extracting and uploading the audio.
-* **Try it free:** sign in with GitHub for free hours, then add more with a monthly or one-time GitHub sponsorship.
-* **Supports Subgen:** it helps fund the time I put into this project.
+* **Try it free:** sign in with GitHub and get 5 free hours (GitHub accounts older than 30 days).
+* **Then pay for what you need:** monthly plans from $3 (36 hours a month) or one-time packs that never expire, both through GitHub Sponsors. Big backlog? A one-time pack is unlocked all at once.
+* **Supports Subgen:** every sponsorship helps fund the time I put into this project.
+* **Same Bazarr setup:** the same Whisper provider settings as Subgen, with your mermeow URL as the endpoint, so switching between the two is just changing that one field.
 
 mermeow only works through Bazarr (no Plex, Jellyfin, Emby or Tautulli webhooks). Only the audio Bazarr sends is uploaded, and it's deleted when the job finishes. Subgen itself stays free and open source, and running it on your own hardware is still the main way to use it.
 
@@ -126,6 +128,8 @@ mermeow only works through Bazarr (no Plex, Jellyfin, Emby or Tautulli webhooks)
 
 ## ⚡ Quick Start: Bazarr (The Bare Minimum)
 If you just want to plug Subgen into Bazarr and get going, here is the absolute minimum you need to configure in your Subgen Docker container. **No path mapping or media mounts are needed!**
+
+> Rather not run anything at all? Skip step 1: sign in at [mermeow.com](https://mermeow.com) and use your mermeow URL as the endpoint in step 2. Steps 2 and 3 are the same.
 
 **1. Set your Environment Variables in Subgen:**
 * Pick the image for your hardware (see [Docker](#1-docker-recommended)) and give the container the GPU: `--gpus all` for NVIDIA, `--device /dev/dri` for Intel or AMD. whisper.cpp uses the GPU automatically. (`TRANSCRIBE_DEVICE=cuda` is only needed for faster-whisper.)
@@ -179,6 +183,7 @@ The easiest way to run Subgen is via Docker. We maintain images on Docker Hub (`
 | `mccloud/subgen:vulkan` (also `:amd`) | Intel iGPU/Arc, AMD GPUs and APUs, any other Vulkan GPU (amd64 and arm64) | `--device /dev/dri` |
 | `mccloud/subgen:cpu` | No GPU (amd64 and arm64) | |
 | `mccloud/subgen:jetson` | NVIDIA Jetson Orin / Thor | see below |
+| *(nothing to install)* | No suitable hardware, Bazarr only | [mermeow](#mermeow): hosted, paste a URL into Bazarr |
 
 Each tag also has a version-pinned copy (e.g. `:2026.11.5-cuda`). Development builds use the same names with a `dev-` prefix (`:dev-cuda`, `:dev-vulkan`, `:dev-cpu`, `:dev-jetson`; `:dev` is `:dev-cuda`) and may be unstable.
 
@@ -411,6 +416,7 @@ Running two files at once is **not** twice as fast on a GPU: one transcription a
 * **GPU:** `CONCURRENT_TRANSCRIPTIONS=1` gives nearly the same throughput with half the memory. Use `2` if you have spare video memory and want a Bazarr request to start while a webhook job is still running (Bazarr requests already jump ahead of queued webhook jobs).
 * **CPU:** leave `WHISPER_THREADS` unset. Subgen shares the cores between the slots, which is close to the best you can get.
 * **Running out of memory:** lower `CONCURRENT_TRANSCRIPTIONS` first, then use a smaller or quantized model (`large-v3-turbo-q5_0`, `medium`). Memory per slot is roughly the model file size plus a few hundred MB.
+* **CPU only and a big backlog:** at 2.5x to 6x real time, a 45-minute episode takes about 8 to 18 minutes on a CPU. That's fine for new episodes as they arrive. For a large backlog through Bazarr, [mermeow](#mermeow) does an hour of audio in about 20 seconds.
 
 ---
 
