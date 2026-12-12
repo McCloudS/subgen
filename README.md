@@ -206,7 +206,9 @@ Each tag also has a version-pinned copy (e.g. `:2026.11.5-cuda`). Development bu
 A standalone install transcribes with faster-whisper. To use whisper.cpp instead (for example on an AMD or Intel GPU), build or install `whisper-cli` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and put it on your `PATH` or set `WHISPER_CLI_PATH`; subgen then picks it automatically (see `TRANSCRIBE_BACKEND`).
 
 ### 3. Unraid
-While Unraid doesn't have an app or template for quick install, with minor manual work, you can easily install it. See [this discussion thread](https://github.com/McCloudS/subgen/discussions/137) for pictures and steps.
+Search for **subgen** in the **Apps** tab (Community Applications) and install it. The template is [`subgen.xml`](subgen.xml) in this repository: pick a Whisper model from the dropdown (or set **Custom Model File** for your own GGML file), map your media folder, and keep `--gpus all` in **Extra Parameters** for NVIDIA. For an Intel or AMD GPU, change the repository to `mccloud/subgen:vulkan` and replace `--gpus all` with `--device /dev/dri`; with no GPU, use `mccloud/subgen:cpu` and remove `--gpus all`.
+
+If subgen doesn't show up in Apps, see [this discussion thread](https://github.com/McCloudS/subgen/discussions/137) for manual steps. Thanks to catduckgnaf for the template improvements.
 
 ---
 
