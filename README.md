@@ -4,7 +4,7 @@
 <img src="icon.svg" width="200" alt="Subgen">
 
 > [!TIP]
-> **No GPU? No problem.** [mermeow](https://mermeow.com) is a hosted Bazarr Whisper provider built on Subgen. Paste one URL into Bazarr and get subtitles without running anything yourself. Free hours to try it, and it helps fund Subgen. [More below](#mermeow).
+> **No GPU? No problem.** [mermeow](https://mermeow.com) is a hosted Bazarr Whisper provider built on Subgen. Paste one URL into Bazarr and get subtitles without running anything yourself, and translate them into any language. Free hours to try it, and it helps fund Subgen. [More below](#mermeow).
 
 <details>
 <summary><strong>Updates:</strong></summary>
