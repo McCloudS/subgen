@@ -96,6 +96,20 @@ class TestBoolAndEquality:
     def test_valid_language_not_equal_to_none(self):
         assert LanguageCode.ENGLISH != LanguageCode.NONE
 
+    def test_string_equality_matches_codes_and_names(self):
+        assert LanguageCode.ENGLISH == "en"
+        assert LanguageCode.ENGLISH == "eng"
+        assert LanguageCode.ENGLISH == "English"
+        assert LanguageCode.ENGLISH == "EN"
+        assert LanguageCode.GERMAN == "Deutsch"
+        assert "en" == LanguageCode.ENGLISH
+
+    def test_string_equality_rejects_mismatches_and_none(self):
+        assert LanguageCode.ENGLISH != "fr"
+        assert LanguageCode.ENGLISH != "zz"
+        assert LanguageCode.NONE != "zz"
+        assert LanguageCode.NONE != ""
+
 
 class TestIsValidLanguage:
     def test_valid_iso(self):

@@ -193,7 +193,10 @@ class LanguageCode(Enum):
             # If compared to None, return False unless self is None
             return self.iso_639_1 is None
         if isinstance(other, str):  # Allow comparison with a string
-            return self.value == LanguageCode.from_string(other)
+            return (
+                self is not LanguageCode.NONE
+                and self is LanguageCode.from_string(other)
+            )
         if isinstance(other, LanguageCode):
             # Normal comparison for LanguageCode instances
             return self.iso_639_1 == other.iso_639_1
