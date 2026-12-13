@@ -415,6 +415,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._queued = set()     # Tracks task IDs waiting in queue
         self._processing = set() # Tracks task IDs currently being handled
         self._lock = Lock()
+        self._seq = 0
         self._persist_path = persist_path or None
         self._persisted = {}     # path -> record, in queue order
         self._persist_warned = False
@@ -442,8 +443,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 task_type = item.get("type", "transcribe")
                 priority = 0 if task_type == "detect_language" else (1 if task_type == "asr" else 2)
                 
-                # PriorityQueue requires a tuple: (priority, tie_breaker, item)
-                super().put((priority, time.time(), item), block, timeout)
+                # PriorityQueue needs a strictly unique tie-breaker so dicts are never
+                # compared when consecutive puts share the same clock tick.
+                seq = self._seq
+                self._seq += 1
+                super().put((priority, seq, item), block, timeout)
                 self._queued.add(task_id)
                 rec = _persist_record(item) if self._persist_path else None
                 if rec is not None:
@@ -454,7 +458,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
 
     def get(self, block=True, timeout=None):
         # PriorityQueue returns the tuple, we want just the item
-        priority, timestamp, item = super().get(block, timeout)
+        _priority, _seq, item = super().get(block, timeout)
         with self._lock:
             task_id = item["path"]
             self._queued.discard(task_id)

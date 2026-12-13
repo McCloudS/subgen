@@ -35,6 +35,13 @@ class TestPut:
         assert q.put(_task("/a/b.mkv")) is True
         assert q.put(_task("/a/c.mkv")) is True
 
+    def test_same_timestamp_ties_preserve_fifo_without_comparing_dicts(self, q, monkeypatch):
+        monkeypatch.setattr(time, "time", lambda: 1700000000.0)
+        assert q.put(_task("/a/1.mkv")) is True
+        assert q.put(_task("/a/2.mkv")) is True
+        assert q.put(_task("/a/3.mkv")) is True
+        assert [q.get()["path"] for _ in range(3)] == ["/a/1.mkv", "/a/2.mkv", "/a/3.mkv"]
+
     def test_duplicate_while_processing_returns_false(self, q):
         q.put(_task("/a/b.mkv"))
         q.get()  # moves to _processing
