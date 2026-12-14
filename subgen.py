@@ -4159,18 +4159,19 @@ def _inotify_watch_limit():
 
 
 def _watch_backend(path, mode, mounts):
-    global _inotify_folders
+    """Returns (use_events, reason, folders). folders counts against the shared inotify budget, which
+    the caller charges only once the events watch is scheduled."""
     if mode != "auto":
-        return mode == "events", f"WATCH_MODE={mode}"
+        return mode == "events", f"WATCH_MODE={mode}", 0
     real_path = os.path.realpath(path)
     mount = max((point for point in mounts if _within_watch_root(real_path, point)),
                 key=len, default=None)
     fs_type = mounts.get(mount, "unknown filesystem")
     if fs_type not in _LOCAL_FILESYSTEMS:
-        return False, fs_type
+        return False, fs_type, 0
     for point, kind in mounts.items():
         if kind not in _LOCAL_FILESYSTEMS and point != real_path and _within_watch_root(point, real_path):
-            return False, f"{kind} submount"
+            return False, f"{kind} submount", 0
     # The polling observer follows symlinked folders but recursive inotify does not.
     # watchdog also skips folders silently once the inotify watch limit is reached, so keep
     # a tree on polling when it would use over half the limit (roots share one limit).
@@ -4178,13 +4179,12 @@ def _watch_backend(path, mode, mounts):
     limit = _inotify_watch_limit()
     symlinked, folders = _scan_tree(path, limit // 2 - _inotify_folders if limit else float("inf"))
     if symlinked:
-        return False, "symlinked folder"
+        return False, "symlinked folder", 0
     if limit and _inotify_folders + folders > limit // 2:
         logging.warning(f"{path} has too many folders for fs.inotify.max_user_watches={limit}, polling it. "
                         f"Raise fs.inotify.max_user_watches to watch it with events.")
-        return False, "too many folders for the inotify watch limit"
-    _inotify_folders += folders
-    return True, fs_type
+        return False, "too many folders for the inotify watch limit", 0
+    return True, fs_type, folders
 
 
 def _watch_settle_seconds(default=15.0):
@@ -4393,7 +4393,7 @@ def _schedule_watch(path, use_events):
 
 def _watch_folders(paths):
     """Start the needed process-wide observers and add new folder roots."""
-    global _settle_worker, _admit_jobs, _admit_threads
+    global _settle_worker, _admit_jobs, _admit_threads, _inotify_folders
     # watchdog takes each emitter's first directory snapshot inside schedule()/start(), which can
     # take minutes on a large network share. _watcher_start_lock serialises that slow work, and
     # _watcher_lock is only held for the bookkeeping so stop_watching() never waits on a snapshot.
@@ -4426,11 +4426,12 @@ def _watch_folders(paths):
             if mode is None:
                 mode = _watch_mode()
                 mounts = _read_watch_mounts() if mode == "auto" else {}
-            use_events, reason = _watch_backend(path, mode, mounts)
+            use_events, reason, folders = _watch_backend(path, mode, mounts)
             if use_events:
                 try:
                     if not _schedule_watch(path, True):
                         return
+                    _inotify_folders += folders  # charged only once the watch exists
                 except (OSError, RuntimeError) as e:
                     limit = {errno.ENOSPC: "fs.inotify.max_user_watches",
                              errno.EMFILE: "fs.inotify.max_user_instances"}.get(getattr(e, "errno", None))
@@ -4438,8 +4439,15 @@ def _watch_folders(paths):
                     logging.warning(f"Cannot watch {path} with filesystem events: {e}. "
                                     f"Falling back to polling. {hint} WATCH_MODE=poll to use polling directly.")
                     use_events, reason = False, "events unavailable"
-            if not use_events and not _schedule_watch(path, False):
-                return
+            if not use_events:
+                # A root that vanished, or a tree too deep for watchdog's snapshot (RecursionError),
+                # must not leave the roots after it unwatched.
+                try:
+                    if not _schedule_watch(path, False):
+                        return
+                except (OSError, RuntimeError) as e:
+                    logging.warning(f"Cannot watch {path}: {e}")
+                    continue
             backend = "events" if use_events else "polling"
             logging.info(f"Watching for new files in {path} ({backend}, {reason})")
 

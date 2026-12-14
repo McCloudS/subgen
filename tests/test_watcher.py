@@ -926,3 +926,53 @@ def test_event_watched_roots_share_the_inotify_limit(watcher, monkeypatch, tmp_p
     assert f"Watching for new files in {roots[0]} (events, ext4)" in caplog.messages
     assert f"Watching for new files in {roots[1]} (polling, too many folders for the inotify watch limit)" \
         in caplog.messages
+
+
+def test_roots_that_cannot_be_watched_do_not_stop_later_roots(watcher, monkeypatch, tmp_path, caplog):
+    from watchdog.observers.api import BaseObserver
+
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4")])
+    limit_file = tmp_path / "max_user_watches"
+    limit_file.write_text("1000\n")
+    monkeypatch.setattr(subgen, "_INOTIFY_LIMIT_FILE", limit_file)
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    deep, gone, other = tmp_path / "deep", tmp_path / "gone", tmp_path / "other"
+    (gone / "season").mkdir(parents=True)
+    other.mkdir()
+    # Too many folders for inotify, so it is polled, and too deep for watchdog's recursive
+    # polling snapshot (RecursionError, a RuntimeError).
+    deep.mkdir()
+    node = deep
+    for _ in range(1020):  # os.makedirs would recurse this deep itself
+        node = node / "d"
+        node.mkdir()
+    # `gone` is deleted after it was classified and before watchdog schedules it, so both the
+    # events setup and the polling fallback hit a real missing directory.
+    real_schedule = BaseObserver.schedule
+
+    def schedule(self, handler, path, *args, **kwargs):
+        if path == str(gone):
+            shutil.rmtree(gone, ignore_errors=True)
+        return real_schedule(self, handler, path, *args, **kwargs)
+
+    monkeypatch.setattr(BaseObserver, "schedule", schedule)
+
+    try:
+        subgen._watch_folders((str(deep), str(gone), str(other)))
+        assert f"Cannot watch {deep}" in caplog.text
+        assert f"Cannot watch {gone}" in caplog.text
+        assert subgen._watched_roots == {str(other)}
+        assert subgen._inotify_folders == 1  # only `other`; the failed root's folders are not counted
+
+        media = other / "episode.mkv"
+        media.write_bytes(b"media")
+        _wait_for(lambda: admitted, timeout=3)
+        assert admitted == [str(media)]
+    finally:
+        subgen.stop_watching()
+        # shutil.rmtree would recurse as deeply as the tree
+        while node != deep:
+            node.rmdir()
+            node = node.parent
