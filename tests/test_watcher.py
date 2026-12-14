@@ -47,6 +47,7 @@ def watcher(monkeypatch):
     subgen.stop_watching()
     subgen._watcher_stopped = False
     monkeypatch.setattr(subgen, "WATCH_POLL_SECONDS", TEST_POLL_SECONDS)
+    monkeypatch.setattr(subgen, "_SCAN_MAX_SECONDS", TEST_POLL_SECONDS * 4)
     monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", TEST_SETTLE_SECONDS)
     monkeypatch.setattr(subgen, "WATCH_TICK_SECONDS", TEST_TICK_SECONDS)
     monkeypatch.setattr(subgen, "monitor", True)
@@ -1048,3 +1049,11 @@ def test_folder_scanner_backs_off_quiet_folders_within_its_cap_and_budget(watche
     began = time.monotonic()
     _wait_for(lambda: admitted, timeout=6)
     assert time.monotonic() - began < 3 + TEST_SETTLE_SECONDS + 1
+
+    # d7 just changed, and its new folder is new: both are checked ahead of the quiet folders,
+    # which keep the budget busy, so this doesn't take two 3s caps.
+    (tmp_path / "d7" / "Season 01").mkdir()
+    (tmp_path / "d7" / "Season 01" / "e01.mkv").write_bytes(b"media")
+    began = time.monotonic()
+    _wait_for(lambda: len(admitted) == 2, timeout=10)
+    assert time.monotonic() - began < 2 * subgen.WATCH_POLL_SECONDS + TEST_SETTLE_SECONDS + 1

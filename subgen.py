@@ -4364,9 +4364,9 @@ def _stop_observer_nonblocking(observer):
 class _ScannedFolder:
     __slots__ = ("handler", "identity", "mtime", "names", "interval", "due")
 
-    def __init__(self, handler, identity, mtime, names):
+    def __init__(self, handler, identity, mtime, names, interval):
         self.handler, self.identity, self.mtime, self.names = handler, identity, mtime, names
-        self.interval = WATCH_POLL_SECONDS
+        self.interval = interval
         self.due = time.monotonic()
 
 
@@ -4390,26 +4390,34 @@ class _FolderScanner(threading.Thread):
     changes when an entry in it is created, renamed or deleted, so a folder is listed again only when
     its time changes; files that grow are left to the settle worker. A folder that changed is checked
     again after WATCH_POLL_SECONDS, and each quiet check doubles the wait, up to _SCAN_MAX_SECONDS or
-    as long as _SCAN_BUDGET checks a second take to cover every folder. Same interface as the
-    watchdog observer it replaces."""
+    as long as _SCAN_BUDGET checks a second take to cover every folder. Quiet folders use the whole
+    budget in a big tree, so folders that changed lately, and new ones, are checked first. Same
+    interface as the watchdog observer it replaces."""
 
     def __init__(self):
         super().__init__(daemon=True, name="watcher-scan")
         self._stopping = threading.Event()
-        self._lock = threading.Lock()  # guards _folders, _identities and _due
+        self._lock = threading.Lock()  # guards _folders, _identities and the heaps
         self._folders = {}  # path -> _ScannedFolder
         self._identities = set()  # (st_dev, st_ino) of every scanned folder
-        self._due = []  # heap of (due, path)
+        self._recent = []  # heap of (due, path): folders below the longest wait
+        self._quiet = []  # heap of (due, path): the rest
 
-    def _add(self, path, handler, listing):
+    def _cap(self):
+        return max(_SCAN_MAX_SECONDS, len(self._folders) / _SCAN_BUDGET)
+
+    def _push(self, folder, path):
+        heapq.heappush(self._recent if folder.interval < self._cap() else self._quiet, (folder.due, path))
+
+    def _add(self, path, handler, listing, interval=WATCH_POLL_SECONDS):
         """Add a folder unless it is already scanned under another path (a symlink loop)."""
-        folder = _ScannedFolder(handler, *listing)
+        folder = _ScannedFolder(handler, *listing, interval)
         with self._lock:
             if folder.identity in self._identities:
                 return False
             self._identities.add(folder.identity)
             self._folders[path] = folder
-            heapq.heappush(self._due, (folder.due, path))
+            self._push(folder, path)
         return True
 
     def _drop(self, path):
@@ -4428,7 +4436,7 @@ class _FolderScanner(threading.Thread):
                 if folder == path:
                     raise
                 continue
-            if self._add(folder, handler, listing):
+            if self._add(folder, handler, listing, math.inf):  # just listed: start at the longest wait
                 pending.extend(os.path.join(folder, n) for n, (_, is_dir) in listing[2].items() if is_dir)
 
     def _check(self, path):
@@ -4478,18 +4486,20 @@ class _FolderScanner(threading.Thread):
         with self._lock:
             if self._folders.get(path) is not folder:
                 return
-            cap = max(_SCAN_MAX_SECONDS, len(self._folders) / _SCAN_BUDGET)
-            folder.interval = WATCH_POLL_SECONDS if changed else min(cap, folder.interval * 2)
+            folder.interval = WATCH_POLL_SECONDS if changed else min(self._cap(), folder.interval * 2)
             folder.due = time.monotonic() + folder.interval
-            heapq.heappush(self._due, (folder.due, path))
+            self._push(folder, path)
 
     def run(self):
         while not self._stopping.is_set():
+            began = time.monotonic()
             with self._lock:
-                due, path = self._due[0] if self._due else (time.monotonic() + 1, None)
-                ready = due <= time.monotonic()
+                heaps = [h for h in (self._recent, self._quiet) if h]
+                heap = next((h for h in heaps if h[0][0] <= began), min(heaps, key=lambda h: h[0], default=None))
+                due, path = heap[0] if heap else (began + 1, None)
+                ready = due <= began
                 if ready:
-                    heapq.heappop(self._due)
+                    heapq.heappop(heap)
                     ready = path in self._folders and self._folders[path].due == due
             if not ready:
                 self._stopping.wait(min(1, max(0, due - time.monotonic())))
@@ -4498,7 +4508,7 @@ class _FolderScanner(threading.Thread):
                 self._check(path)
             except Exception:
                 logging.exception(f"Failed to check {path} for new files")
-            self._stopping.wait(1 / _SCAN_BUDGET)
+            self._stopping.wait(max(0, began + 1 / _SCAN_BUDGET - time.monotonic()))
 
     def stop(self):
         self._stopping.set()
