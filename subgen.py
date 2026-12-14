@@ -712,7 +712,9 @@ _CONJUNCTIONS = frozenset({
 })
 
 def seconds_to_srt_timestamp(seconds: float) -> str:
-    millis = int(round(seconds * 1000))
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
+        return "00:00:00,000"
+    millis = max(0, int(round(seconds * 1000)))
     hours,  millis = divmod(millis, 3_600_000)
     minutes, millis = divmod(millis, 60_000)
     secs,   millis = divmod(millis, 1_000)
