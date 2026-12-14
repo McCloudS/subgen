@@ -976,3 +976,29 @@ def test_roots_that_cannot_be_watched_do_not_stop_later_roots(watcher, monkeypat
         while node != deep:
             node.rmdir()
             node = node.parent
+
+
+def test_directory_moved_into_a_watched_root_reports_files_created_in_it_later(
+    watcher, monkeypatch, tmp_path
+):
+    # watchdog before 7.1.0 adds no inotify watch for a directory moved in from outside the tree.
+    if sys.platform != "linux":
+        pytest.skip("inotify is Linux only")
+    monkeypatch.setenv("WATCH_MODE", "events")
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    root, outside = tmp_path / "library", tmp_path / "outside"
+    root.mkdir()
+    (outside / "show").mkdir(parents=True)
+    (outside / "show" / "s01e01.mkv").write_bytes(b"media")
+
+    subgen._watch_folders((str(root),))
+    if type(subgen._event_observer).__module__ != "watchdog.observers.inotify":
+        pytest.skip("inotify observer unavailable")
+    shutil.move(str(outside / "show"), str(root / "show"))
+    moved_in = root / "show" / "s01e01.mkv"
+    _wait_for(lambda: str(moved_in) in admitted, timeout=5)
+
+    later = root / "show" / "s01e02.mkv"
+    later.write_bytes(b"media")
+    _wait_for(lambda: str(later) in admitted, timeout=5)

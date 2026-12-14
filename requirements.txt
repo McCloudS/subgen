@@ -12,4 +12,4 @@ av<19
 uvicorn
 python-multipart
 ffmpeg-python
-watchdog>=4.0
+watchdog>=7.1.1
