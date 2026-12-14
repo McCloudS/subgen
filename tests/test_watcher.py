@@ -13,7 +13,6 @@ import threading
 import time
 
 import pytest
-from watchdog.observers.polling import PollingObserverVFS
 
 
 TEST_SETTLE_SECONDS = 0.4
@@ -163,7 +162,7 @@ def test_watch_mode_auto_from_mount_table(watcher, monkeypatch, tmp_path, caplog
     assert f"Watching for new files in {root} ({backend}, {reason})" in caplog.messages
     observer = subgen._event_observer if backend == "events" else subgen._observer
     assert observer.is_alive()
-    assert len(observer.emitters) == 1
+    assert subgen._watched_roots == {str(root)}
 
 
 @pytest.mark.parametrize("already_watching", [False, True], ids=["new-observer", "running-observer"])
@@ -222,7 +221,6 @@ def test_watch_stop_both_observers(watcher, monkeypatch, tmp_path):
     assert subgen._admit_threads is admit_threads
     for observer in (subgen._event_observer, subgen._observer):
         assert observer.is_alive()
-        assert len(observer.emitters) == 1
 
     subgen.stop_watching()
     subgen._watch_folders((str(local), str(remote)))
@@ -266,7 +264,6 @@ def test_repeated_scans_and_nested_path_keep_one_watch(watcher, tmp_path):
     assert subgen._observer is observer
     assert observer.is_alive()
     assert subgen._watched_roots == {str(root)}
-    assert len(observer.emitters) == 1
 
 
 def test_distinct_folder_uses_same_observer(watcher, tmp_path):
@@ -281,15 +278,12 @@ def test_distinct_folder_uses_same_observer(watcher, tmp_path):
     assert subgen._observer is observer
     assert observer.is_alive()
     assert subgen._watched_roots == {str(first), str(second)}
-    assert len(observer.emitters) == 2
-    assert all(emitter.is_alive() for emitter in observer.emitters)
 
 
 def test_stop_watching_stops_threads_and_prevents_restart(watcher, tmp_path):
     subgen._watch_folders((str(tmp_path),))
     observer = subgen._observer
     worker = subgen._settle_worker
-    emitters = tuple(observer.emitters)
     media = tmp_path / "pending.mkv"
     media.write_bytes(b"pending")
     _wait_for(lambda: str(media) in subgen._settling)
@@ -299,7 +293,6 @@ def test_stop_watching_stops_threads_and_prevents_restart(watcher, tmp_path):
 
     assert not observer.is_alive()
     assert not worker.is_alive()
-    assert all(not emitter.is_alive() for emitter in emitters)
     assert subgen._observer is None
     assert not subgen._watched_roots
     assert subgen._watcher_stopped
@@ -351,20 +344,17 @@ def test_stop_watching_does_not_wait_for_slow_first_snapshot(watcher, monkeypatc
     release = threading.Event()
     calls = []
 
-    def slow_listdir(path="."):
-        # Only the first listing (the emitter's baseline snapshot) is slow.
+    list_folder = subgen._list_folder
+
+    def slow_list_folder(path):
+        # Only the first listing (the scanner's baseline) is slow.
         if not calls:
             calls.append(path)
             entered.set()
             release.wait(8)
-        # watchdog's snapshot expects os.scandir() entries, not names.
-        with os.scandir(path) as entries:
-            return list(entries)
+        return list_folder(path)
 
-    def make_observer(timeout):
-        return PollingObserverVFS(os.stat, slow_listdir, polling_interval=timeout)
-
-    monkeypatch.setattr(subgen, "Observer", make_observer)
+    monkeypatch.setattr(subgen, "_list_folder", slow_list_folder)
 
     errors = []
 
@@ -636,6 +626,8 @@ def test_stop_watching_with_admission_in_flight_returns_quickly(watcher, monkeyp
 
 
 def test_file_changed_while_being_checked_is_checked_again(watcher, monkeypatch, tmp_path):
+    # Needs an observer that reports the growth; the polling scanner only reports new names.
+    monkeypatch.setenv("WATCH_MODE", "events")
     monkeypatch.setattr(subgen, "_probe_workers", lambda: 2)
     release = threading.Event()
     seen = []
@@ -675,21 +667,6 @@ def test_growth_the_observer_misses_restarts_the_window_from_the_change(
     # moment the file grew.
     settle = 3.0
     monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", settle)
-    first_stat = {}
-
-    def stale_stat(path):
-        # Report each media file as it was when first seen, like the share did.
-        if not str(path).endswith(".mkv"):
-            return os.stat(path)
-        return first_stat.setdefault(path, os.stat(path))
-
-    monkeypatch.setattr(
-        subgen,
-        "Observer",
-        lambda timeout: PollingObserverVFS(
-            stale_stat, os.scandir, polling_interval=TEST_POLL_SECONDS
-        ),
-    )
     admitted = []
     monkeypatch.setattr(
         subgen,
@@ -827,6 +804,8 @@ def test_file_that_grew_while_queued_for_a_check_is_not_admitted_at_its_old_size
     watcher, monkeypatch, tmp_path
 ):
     # One admit thread, held by file A. B settles and its job waits behind A, then B grows.
+    # Needs an observer that reports the growth; the polling scanner only reports new names.
+    monkeypatch.setenv("WATCH_MODE", "events")
     monkeypatch.setattr(subgen, "_probe_workers", lambda: 1)
     release = threading.Event()
     admitted = []  # (path, size at admission)
@@ -942,8 +921,7 @@ def test_roots_that_cannot_be_watched_do_not_stop_later_roots(watcher, monkeypat
     deep, gone, other = tmp_path / "deep", tmp_path / "gone", tmp_path / "other"
     (gone / "season").mkdir(parents=True)
     other.mkdir()
-    # Too many folders for inotify, so it is polled, and too deep for watchdog's recursive
-    # polling snapshot (RecursionError, a RuntimeError).
+    # Too many folders for inotify, so it is polled; the folder scanner handles the depth.
     deep.mkdir()
     node = deep
     for _ in range(1020):  # os.makedirs would recurse this deep itself
@@ -962,9 +940,8 @@ def test_roots_that_cannot_be_watched_do_not_stop_later_roots(watcher, monkeypat
 
     try:
         subgen._watch_folders((str(deep), str(gone), str(other)))
-        assert f"Cannot watch {deep}" in caplog.text
         assert f"Cannot watch {gone}" in caplog.text
-        assert subgen._watched_roots == {str(other)}
+        assert subgen._watched_roots == {str(deep), str(other)}
         assert subgen._inotify_folders == 1  # only `other`; the failed root's folders are not counted
 
         media = other / "episode.mkv"
@@ -1022,3 +999,52 @@ def test_saved_jobs_survive_a_job_admitted_before_restore(watcher, monkeypatch, 
 
     assert subgen.restore_queue() == 1
     assert restored == [str(saved_media)]
+
+
+def test_folder_scanner_reports_each_new_name_once(watcher, monkeypatch, tmp_path):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    root, outside = tmp_path / "library", tmp_path / "outside"
+    (root / "old").mkdir(parents=True)
+    (root / "old" / "keep.mkv").write_bytes(b"old")
+    (root / "loop").symlink_to(root)  # followed like any folder, without scanning in circles
+    (outside / "show").mkdir(parents=True)
+    (outside / "show" / "s01e01.mkv").write_bytes(b"media")
+    (outside / "keep.mkv").write_bytes(b"new")
+
+    subgen._watch_folders((str(root),))
+    time.sleep(2.5)  # folder times are now old enough to be trusted, so only real changes list again
+
+    (root / "new" / "deeper").mkdir(parents=True)
+    (root / "new" / "deeper" / "e01.mkv").write_bytes(b"media")
+    shutil.move(str(outside / "show"), str(root / "show"))
+    os.replace(outside / "keep.mkv", root / "old" / "keep.mkv")  # same name, new inode
+    expected = {str(root / "new" / "deeper" / "e01.mkv"), str(root / "show" / "s01e01.mkv"),
+                str(root / "old" / "keep.mkv")}
+    _wait_for(lambda: set(admitted) == expected, timeout=5)
+    time.sleep(TEST_SETTLE_SECONDS * 2)
+    assert sorted(admitted) == sorted(expected)
+
+
+def test_folder_scanner_backs_off_quiet_folders_within_its_cap_and_budget(watcher, monkeypatch, tmp_path):
+    monkeypatch.setattr(subgen, "_SCAN_MAX_SECONDS", 1.0)
+    monkeypatch.setattr(subgen, "_SCAN_BUDGET", 100)
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    checks = []
+    check = subgen._FolderScanner._check
+    monkeypatch.setattr(subgen._FolderScanner, "_check",
+                        lambda self, path: checks.append(time.monotonic()) or check(self, path))
+    for i in range(299):
+        (tmp_path / f"d{i}").mkdir()
+
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(5)  # every folder is quiet; 300 folders at 100 checks a second need a 3s cap
+    last_second = [t for t in checks if t > time.monotonic() - 1]
+    assert 30 < len(last_second) <= 100
+
+    media = tmp_path / "d7" / "episode.mkv"
+    media.write_bytes(b"media")
+    began = time.monotonic()
+    _wait_for(lambda: admitted, timeout=6)
+    assert time.monotonic() - began < 3 + TEST_SETTLE_SECONDS + 1

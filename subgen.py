@@ -49,6 +49,7 @@ import ctypes.util
 import errno
 import gc
 import hashlib
+import heapq
 import io
 import json
 import logging
@@ -96,7 +97,6 @@ from watchdog.events import (
     FileSystemEventHandler,
 )
 from watchdog.observers import Observer as EventObserver
-from watchdog.observers.polling import PollingObserver as Observer
 
 from language_code import LanguageCode
 
@@ -4109,7 +4109,9 @@ _watched_roots = set()
 _watcher_lock = threading.Lock()
 _watcher_start_lock = threading.Lock()
 _watcher_stopped = False
-WATCH_POLL_SECONDS = 1.0
+WATCH_POLL_SECONDS = 1.0  # how soon a polled folder that just changed is checked again
+_SCAN_BUDGET = 50  # folder checks per second, shared by every polled root
+_SCAN_MAX_SECONDS = 30.0  # longest wait for a quiet folder, unless the budget needs longer
 _MOUNTS_FILE = "/proc/self/mounts"
 _INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
 _inotify_folders = 0  # folders of the roots already chosen for events; reset by stop_watching()
@@ -4359,6 +4361,149 @@ def _stop_observer_nonblocking(observer):
         logging.exception("Failed to stop file watcher observer")
 
 
+class _ScannedFolder:
+    __slots__ = ("handler", "identity", "mtime", "names", "interval", "due")
+
+    def __init__(self, handler, identity, mtime, names):
+        self.handler, self.identity, self.mtime, self.names = handler, identity, mtime, names
+        self.interval = WATCH_POLL_SECONDS
+        self.due = time.monotonic()
+
+
+def _list_folder(path):
+    """(identity, mtime, {name: (inode, is_dir)}) of one folder. mtime is None when it is too close
+    to now to trust: folder times tick coarsely, so a change in the same tick would leave it equal."""
+    st = os.stat(path)
+    names = {}
+    with os.scandir(path) as entries:
+        for entry in entries:
+            try:
+                names[entry.name] = (entry.inode(), entry.is_dir())  # is_dir() follows symlinks
+            except OSError:
+                pass  # gone already
+    mtime = st.st_mtime_ns if time.time_ns() - st.st_mtime_ns > 2_000_000_000 else None
+    return (st.st_dev, st.st_ino), mtime, names
+
+
+class _FolderScanner(threading.Thread):
+    """Polls folders instead of files, for roots that can't use filesystem events. A folder's time
+    changes when an entry in it is created, renamed or deleted, so a folder is listed again only when
+    its time changes; files that grow are left to the settle worker. A folder that changed is checked
+    again after WATCH_POLL_SECONDS, and each quiet check doubles the wait, up to _SCAN_MAX_SECONDS or
+    as long as _SCAN_BUDGET checks a second take to cover every folder. Same interface as the
+    watchdog observer it replaces."""
+
+    def __init__(self):
+        super().__init__(daemon=True, name="watcher-scan")
+        self._stopping = threading.Event()
+        self._lock = threading.Lock()  # guards _folders, _identities and _due
+        self._folders = {}  # path -> _ScannedFolder
+        self._identities = set()  # (st_dev, st_ino) of every scanned folder
+        self._due = []  # heap of (due, path)
+
+    def _add(self, path, handler, listing):
+        """Add a folder unless it is already scanned under another path (a symlink loop)."""
+        folder = _ScannedFolder(handler, *listing)
+        with self._lock:
+            if folder.identity in self._identities:
+                return False
+            self._identities.add(folder.identity)
+            self._folders[path] = folder
+            heapq.heappush(self._due, (folder.due, path))
+        return True
+
+    def _drop(self, path):
+        with self._lock:
+            for name in [p for p in self._folders if _within_watch_root(p, path)]:
+                self._identities.discard(self._folders.pop(name).identity)
+
+    def schedule(self, handler, path, recursive=True):
+        # Record what exists now, like watchdog's first snapshot, so existing files aren't reported.
+        pending = [path]
+        while pending:
+            folder = pending.pop()
+            try:
+                listing = _list_folder(folder)
+            except OSError:
+                if folder == path:
+                    raise
+                continue
+            if self._add(folder, handler, listing):
+                pending.extend(os.path.join(folder, n) for n, (_, is_dir) in listing[2].items() if is_dir)
+
+    def _check(self, path):
+        with self._lock:
+            folder = self._folders.get(path)
+        if folder is None:
+            return
+        listing = None
+        try:
+            st = os.stat(path)
+            if folder.mtime is None or (st.st_dev, st.st_ino, st.st_mtime_ns) != (*folder.identity, folder.mtime):
+                listing = _list_folder(path)
+        except (FileNotFoundError, NotADirectoryError):
+            self._drop(path)
+            return
+        except OSError:
+            pass  # e.g. a share that is briefly unreachable: keep the last listing and try again
+        changed = listing is not None and listing[2] != folder.names
+        if listing is not None:
+            old = folder.names
+            with self._lock:
+                self._identities.discard(folder.identity)
+                self._identities.add(listing[0])
+            folder.identity, folder.mtime, folder.names = listing
+            for name, (inode, is_dir) in folder.names.items():
+                if old.get(name) == (inode, is_dir):
+                    continue
+                child = os.path.join(path, name)
+                if old.get(name, (0, False))[1]:
+                    self._drop(child)  # a folder was replaced
+                if not is_dir:
+                    folder.handler.on_created(FileCreatedEvent(child))
+                    continue
+                # A new folder's own first check lists it and reports every file in it.
+                try:
+                    child_st = os.stat(child)
+                except OSError:
+                    continue
+                self._add(child, folder.handler, ((child_st.st_dev, child_st.st_ino), None, {}))
+            for name, (_, is_dir) in old.items():
+                if name not in folder.names:
+                    child = os.path.join(path, name)
+                    if is_dir:
+                        self._drop(child)
+                    else:
+                        folder.handler.on_deleted(FileDeletedEvent(child))
+        with self._lock:
+            if self._folders.get(path) is not folder:
+                return
+            cap = max(_SCAN_MAX_SECONDS, len(self._folders) / _SCAN_BUDGET)
+            folder.interval = WATCH_POLL_SECONDS if changed else min(cap, folder.interval * 2)
+            folder.due = time.monotonic() + folder.interval
+            heapq.heappush(self._due, (folder.due, path))
+
+    def run(self):
+        while not self._stopping.is_set():
+            with self._lock:
+                due, path = self._due[0] if self._due else (time.monotonic() + 1, None)
+                ready = due <= time.monotonic()
+                if ready:
+                    heapq.heappop(self._due)
+                    ready = path in self._folders and self._folders[path].due == due
+            if not ready:
+                self._stopping.wait(min(1, max(0, due - time.monotonic())))
+                continue
+            try:
+                self._check(path)
+            except Exception:
+                logging.exception(f"Failed to check {path} for new files")
+            self._stopping.wait(1 / _SCAN_BUDGET)
+
+    def stop(self):
+        self._stopping.set()
+
+
 def _schedule_watch(path, use_events):
     """Schedule one root while holding _watcher_start_lock."""
     global _observer, _event_observer
@@ -4371,7 +4516,7 @@ def _schedule_watch(path, use_events):
             if use_events:
                 observer = _event_observer = EventObserver()
             else:
-                observer = _observer = Observer(timeout=WATCH_POLL_SECONDS)
+                observer = _observer = _FolderScanner()
 
     # Reads and closes do not affect file settling.
     event_filter = [FileCreatedEvent, FileModifiedEvent, FileMovedEvent, FileDeletedEvent] if use_events else None
@@ -4452,8 +4597,7 @@ def _watch_folders(paths):
                                     f"Falling back to polling. {hint} WATCH_MODE=poll to use polling directly.")
                     use_events, reason = False, "events unavailable"
             if not use_events:
-                # A root that vanished, or a tree too deep for watchdog's snapshot (RecursionError),
-                # must not leave the roots after it unwatched.
+                # A root that vanished must not leave the roots after it unwatched.
                 try:
                     if not _schedule_watch(path, False):
                         return
