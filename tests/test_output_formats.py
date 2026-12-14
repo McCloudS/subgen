@@ -146,3 +146,46 @@ def test_lrc_joins_wrapped_lines_with_a_space(tmp_path):
     subgen.write_lrc(RESULT, str(path))
     lines = path.read_text(encoding="utf-8").splitlines()
     assert lines == ["[00:00.00]Hello there, General Kenobi.", "[00:02.00]You are a bold one."]
+
+
+class TestCueIntervalsAreForward:
+    """Every cue must end after it starts (#426): Bazarr and other clients reject the response otherwise."""
+
+    BAD = subgen.TranscriptionResult(
+        segments=[
+            {"start": 0.1, "end": 0.8, "text": "Valid cue"},
+            {"start": 1.0, "end": 1.0, "text": "Zero duration"},
+            {"start": 2.0, "end": 1.9, "text": "Reversed interval"},
+        ],
+        language="en",
+    )
+
+    @staticmethod
+    def _millis(ts):
+        h, m, rest = ts.replace(",", ".").split(":")
+        return round((int(h) * 3600 + int(m) * 60 + float(rest)) * 1000)
+
+    @pytest.mark.parametrize("fmt", ["srt", "vtt"])
+    def test_no_cue_ends_at_or_before_its_start(self, fmt):
+        import re
+        out = subgen.format_transcription(self.BAD, fmt)
+        cues = re.findall(r"(\d+:\d+:\d+[,.]\d+) --> (\d+:\d+:\d+[,.]\d+)", out)
+        assert len(cues) == 3
+        for start, end in cues:
+            assert self._millis(end) > self._millis(start)
+
+    def test_valid_cue_is_unchanged(self):
+        out = subgen.segments_to_srt(self.BAD.segments)
+        assert "00:00:00,100 --> 00:00:00,800\nValid cue" in out
+
+    def test_reordered_bpe_tokens_give_a_forward_word(self):
+        raw = [{
+            "text": " Testing", "offsets": {"from": 900, "to": 1200},
+            "tokens": [
+                {"text": " Test", "offsets": {"from": 1000, "to": 1200}},
+                {"text": "ing", "offsets": {"from": 900, "to": 1000}},
+            ],
+        }]
+        words = subgen._wcp_tokens_to_words(raw)
+        assert [w["word"] for w in words] == ["Testing"]
+        assert words[0]["end"] > words[0]["start"]

@@ -718,13 +718,19 @@ def seconds_to_srt_timestamp(seconds: float) -> str:
     secs,   millis = divmod(millis, 1_000)
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
+def _cue_times(seg: dict) -> tuple:
+    """(start, end) in seconds with end at least 1 ms after start, so no cue is empty or reversed."""
+    start = seg["start"]
+    return start, max(seg["end"], start + 0.001)
+
 def segments_to_srt(segments: list, filepath: str = None) -> str:
     """Serialise subtitle segment dicts to SRT.  Writes file if filepath given."""
     lines = []
     for i, seg in enumerate(segments, start=1):
+        start, end = _cue_times(seg)
         lines.append(
             f"{i}\n"
-            f"{seconds_to_srt_timestamp(seg['start'])} --> {seconds_to_srt_timestamp(seg['end'])}\n"
+            f"{seconds_to_srt_timestamp(start)} --> {seconds_to_srt_timestamp(end)}\n"
             f"{seg['text']}\n"
         )
     content = "\n".join(lines)
@@ -744,8 +750,9 @@ def format_transcription(result, fmt: str, task: str = "transcribe") -> str:
     if fmt == "vtt":
         cues = ["WEBVTT\n"]
         for seg in segments:
-            start = seconds_to_srt_timestamp(seg["start"]).replace(",", ".")
-            end = seconds_to_srt_timestamp(seg["end"]).replace(",", ".")
+            seg_start, seg_end = _cue_times(seg)
+            start = seconds_to_srt_timestamp(seg_start).replace(",", ".")
+            end = seconds_to_srt_timestamp(seg_end).replace(",", ".")
             cues.append(f"{start} --> {end}\n{seg['text']}\n")
         return "\n".join(cues)
     if fmt in ("txt", "text"):
@@ -2136,7 +2143,8 @@ def _wcp_tokens_to_words(transcription: list) -> list:
             else:
                 # continuation token: keep it verbatim (it may start with a hyphen, "-note")
                 words[-1]['word'] += stripped
-                words[-1]['end'] = t_to
+                # BPE offsets can arrive out of order: never move the word's end backwards
+                words[-1]['end'] = max(words[-1]['end'], t_to)
                 if 'p' in tok and '_ps' in words[-1]:
                     words[-1]['_ps'].append(tok['p'])
 
