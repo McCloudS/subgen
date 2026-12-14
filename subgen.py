@@ -418,6 +418,21 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_path = persist_path or None
         self._persisted = {}     # path -> record, in queue order
         self._persist_warned = False
+        # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
+        # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
+        self._saved = self._read_saved()
+        self._persisted = {r["path"]: dict(r) for r in self._saved}
+
+    def _read_saved(self) -> list:
+        if not self._persist_path or not os.path.isfile(self._persist_path):
+            return []
+        try:
+            with open(self._persist_path, encoding="utf-8") as f:
+                saved = json.load(f)
+        except Exception as e:
+            logging.warning(f"Ignoring unreadable queue file {self._persist_path}: {e}")
+            return []
+        return [r for r in saved if isinstance(r, dict) and r.get("path")]
 
     def _save(self):
         """Write the persisted jobs. Caller holds self._lock."""
@@ -469,18 +484,15 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 self._save()
 
     def take_saved(self) -> list:
-        """Read and clear the jobs saved by a previous run."""
-        if not self._persist_path or not os.path.isfile(self._persist_path):
-            return []
-        try:
-            with open(self._persist_path, encoding="utf-8") as f:
-                saved = json.load(f)
-        except Exception as e:
-            logging.warning(f"Ignoring unreadable queue file {self._persist_path}: {e}")
-            saved = []
+        """Return the jobs saved by a previous run, once, and drop them from the queue file."""
         with self._lock:
+            saved, self._saved = self._saved, []
+            for rec in saved:
+                task_id = rec["path"]
+                if task_id not in self._queued and task_id not in self._processing:
+                    self._persisted.pop(task_id, None)
             self._save()  # rewrite with only what this run has queued so far
-        return [r for r in saved if isinstance(r, dict) and r.get("path")]
+        return saved
 
     def is_idle(self):
         with self._lock:

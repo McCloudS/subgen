@@ -2,6 +2,7 @@
 import asyncio
 import errno
 import importlib
+import json
 import logging
 import os
 import re
@@ -1002,3 +1003,22 @@ def test_directory_moved_into_a_watched_root_reports_files_created_in_it_later(
     later = root / "show" / "s01e02.mkv"
     later.write_bytes(b"media")
     _wait_for(lambda: str(later) in admitted, timeout=5)
+
+
+def test_saved_jobs_survive_a_job_admitted_before_restore(watcher, monkeypatch, tmp_path):
+    saved_media = tmp_path / "saved.mkv"
+    saved_media.write_bytes(b"media")
+    queue_file = tmp_path / "queue.json"
+    queue_file.write_text(json.dumps([{"path": str(saved_media), "type": "transcribe"}]))
+    queue = subgen.DeduplicatedQueue(persist_path=str(queue_file))
+    monkeypatch.setattr(subgen, "task_queue", queue)
+    restored = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args, **kw: restored.append(path) or True)
+
+    # The watcher (or an HTTP request) admits a file before restore_queue() runs; the queue
+    # persists after every put, which used to overwrite the previous run's jobs.
+    queue.put({"path": str(tmp_path / "new.mkv"), "type": "transcribe"})
+    assert str(saved_media) in [rec["path"] for rec in json.loads(queue_file.read_text())]
+
+    assert subgen.restore_queue() == 1
+    assert restored == [str(saved_media)]
