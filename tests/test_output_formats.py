@@ -37,6 +37,19 @@ class TestFormatTranscription:
         out = subgen.format_transcription(RESULT, "srt")
         assert out.startswith("1\n00:00:00,000 --> 00:00:01,500\nHello there,\nGeneral Kenobi.\n")
 
+    def test_srt_timestamp_clamps_negative_and_non_finite_to_zero(self):
+        assert subgen.seconds_to_srt_timestamp(-0.5) == "00:00:00,000"
+        assert subgen.seconds_to_srt_timestamp(-0.001) == "00:00:00,000"
+        assert subgen.seconds_to_srt_timestamp(float("nan")) == "00:00:00,000"
+        assert subgen.seconds_to_srt_timestamp(float("inf")) == "00:00:00,000"
+
+        res = subgen.TranscriptionResult(
+            segments=[{"start": -0.25, "end": 1.25, "text": "Lead-in line."}],
+            language="en",
+        )
+        assert subgen.format_transcription(res, "srt").startswith("1\n00:00:00,000 --> 00:00:01,250\n")
+        assert "00:00:00.000 --> 00:00:01.250\nLead-in line." in subgen.format_transcription(res, "vtt")
+
     def test_vtt(self):
         out = subgen.format_transcription(RESULT, "vtt")
         assert out.startswith("WEBVTT\n")
