@@ -4362,17 +4362,16 @@ def _stop_observer_nonblocking(observer):
 
 
 class _ScannedFolder:
-    __slots__ = ("handler", "identity", "mtime", "names", "interval", "due")
+    __slots__ = ("handler", "identity", "names", "interval", "due")
 
-    def __init__(self, handler, identity, mtime, names, interval):
-        self.handler, self.identity, self.mtime, self.names = handler, identity, mtime, names
+    def __init__(self, handler, identity, names, interval):
+        self.handler, self.identity, self.names = handler, identity, names
         self.interval = interval
         self.due = time.monotonic()
 
 
 def _list_folder(path):
-    """(identity, mtime, {name: (inode, is_dir)}) of one folder. mtime is None when it is too close
-    to now to trust: folder times tick coarsely, so a change in the same tick would leave it equal."""
+    """(identity, {name: (inode, is_dir)}) of one folder."""
     st = os.stat(path)
     names = {}
     with os.scandir(path) as entries:
@@ -4381,14 +4380,14 @@ def _list_folder(path):
                 names[entry.name] = (entry.inode(), entry.is_dir())  # is_dir() follows symlinks
             except OSError:
                 pass  # gone already
-    mtime = st.st_mtime_ns if time.time_ns() - st.st_mtime_ns > 2_000_000_000 else None
-    return (st.st_dev, st.st_ino), mtime, names
+    return (st.st_dev, st.st_ino), names
 
 
 class _FolderScanner(threading.Thread):
-    """Polls folders instead of files, for roots that can't use filesystem events. A folder's time
-    changes when an entry in it is created, renamed or deleted, so a folder is listed again only when
-    its time changes; files that grow are left to the settle worker. A folder that changed is checked
+    """Polls folders instead of files, for roots that can't use filesystem events. Each check lists
+    one folder and compares the names in it with the last listing; files that grow are left to the
+    settle worker. The folder's own time is no help: it ticks coarsely, and an SMB client can keep
+    serving a cached one while the listing changes. A folder that changed is checked
     again after WATCH_POLL_SECONDS, and each quiet check doubles the wait, up to _SCAN_MAX_SECONDS or
     as long as _SCAN_BUDGET checks a second take to cover every folder. Quiet folders use the whole
     budget in a big tree, so folders that changed lately, and new ones, are checked first. Same
@@ -4437,30 +4436,27 @@ class _FolderScanner(threading.Thread):
                     raise
                 continue
             if self._add(folder, handler, listing, math.inf):  # just listed: start at the longest wait
-                pending.extend(os.path.join(folder, n) for n, (_, is_dir) in listing[2].items() if is_dir)
+                pending.extend(os.path.join(folder, n) for n, (_, is_dir) in listing[1].items() if is_dir)
 
     def _check(self, path):
         with self._lock:
             folder = self._folders.get(path)
         if folder is None:
             return
-        listing = None
         try:
-            st = os.stat(path)
-            if folder.mtime is None or (st.st_dev, st.st_ino, st.st_mtime_ns) != (*folder.identity, folder.mtime):
-                listing = _list_folder(path)
+            identity, names = _list_folder(path)
         except (FileNotFoundError, NotADirectoryError):
             self._drop(path)
             return
         except OSError:
-            pass  # e.g. a share that is briefly unreachable: keep the last listing and try again
-        changed = listing is not None and listing[2] != folder.names
-        if listing is not None:
+            names = folder.names  # e.g. a share that is briefly unreachable: try again later
+        changed = names != folder.names
+        if changed:
             old = folder.names
             with self._lock:
                 self._identities.discard(folder.identity)
-                self._identities.add(listing[0])
-            folder.identity, folder.mtime, folder.names = listing
+                self._identities.add(identity)
+            folder.identity, folder.names = identity, names
             for name, (inode, is_dir) in folder.names.items():
                 if old.get(name) == (inode, is_dir):
                     continue
@@ -4475,7 +4471,7 @@ class _FolderScanner(threading.Thread):
                     child_st = os.stat(child)
                 except OSError:
                     continue
-                self._add(child, folder.handler, ((child_st.st_dev, child_st.st_ino), None, {}))
+                self._add(child, folder.handler, ((child_st.st_dev, child_st.st_ino), {}))
             for name, (_, is_dir) in old.items():
                 if name not in folder.names:
                     child = os.path.join(path, name)

@@ -1014,14 +1014,19 @@ def test_folder_scanner_reports_each_new_name_once(watcher, monkeypatch, tmp_pat
     (outside / "keep.mkv").write_bytes(b"new")
 
     subgen._watch_folders((str(root),))
-    time.sleep(2.5)  # folder times are now old enough to be trusted, so only real changes list again
+    time.sleep(2.5)  # folder times are now seconds old, as in a library that has been quiet
 
+    # A folder's time can't be trusted: rsync -t and copytree set it back, and an SMB client can
+    # keep serving a cached one. A new name must be found with the time unchanged.
+    old_times = os.stat(root / "old").st_atime_ns, os.stat(root / "old").st_mtime_ns
+    (root / "old" / "copied.mkv").write_bytes(b"media")
     (root / "new" / "deeper").mkdir(parents=True)
     (root / "new" / "deeper" / "e01.mkv").write_bytes(b"media")
     shutil.move(str(outside / "show"), str(root / "show"))
     os.replace(outside / "keep.mkv", root / "old" / "keep.mkv")  # same name, new inode
+    os.utime(root / "old", ns=old_times)
     expected = {str(root / "new" / "deeper" / "e01.mkv"), str(root / "show" / "s01e01.mkv"),
-                str(root / "old" / "keep.mkv")}
+                str(root / "old" / "keep.mkv"), str(root / "old" / "copied.mkv")}
     _wait_for(lambda: set(admitted) == expected, timeout=5)
     time.sleep(TEST_SETTLE_SECONDS * 2)
     assert sorted(admitted) == sorted(expected)
