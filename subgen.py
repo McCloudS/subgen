@@ -1,4 +1,4 @@
-subgen_version = '2026.12.7'
+subgen_version = '2026.12.8'
 
 """
 ENVIRONMENT VARIABLES DOCUMENTATION
@@ -724,8 +724,36 @@ def seconds_to_srt_timestamp(seconds: float) -> str:
     secs,   millis = divmod(millis, 1_000)
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
+_cue_logger = logging.getLogger(__name__)
+
+
+def _cue_millis(seconds):
+    """A cue time as the whole milliseconds the subtitle formats write: negative -> 0, not a number -> None."""
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+        return None
+    return max(0, int(round(seconds * 1000)))
+
+
+def timed_segments(segments: list) -> list:
+    """The segments that make valid timed cues: real numbers, ending after they start once rounded to milliseconds.
+
+    Zero-length, backwards, rounds-to-zero and NaN cues make some players and API clients reject the whole
+    file, so they are dropped (with a warning) instead of written. A slightly negative start is kept as 0.
+    """
+    valid = []
+    for seg in segments:
+        start, end = _cue_millis(seg.get("start")), _cue_millis(seg.get("end"))
+        if start is not None and end is not None and end > start:
+            valid.append(seg)
+    dropped = len(segments) - len(valid)
+    if dropped:
+        _cue_logger.warning("Dropped %d of %d subtitle cue(s) that did not end after they start", dropped, len(segments))
+    return valid
+
+
 def segments_to_srt(segments: list, filepath: str = None) -> str:
     """Serialise subtitle segment dicts to SRT.  Writes file if filepath given."""
+    segments = timed_segments(segments)
     lines = []
     for i, seg in enumerate(segments, start=1):
         lines.append(
@@ -746,6 +774,8 @@ def format_transcription(result, fmt: str, task: str = "transcribe") -> str:
     OpenAI: json ({"text"} only), text, srt, vtt, verbose_json.
     """
     segments = result.segments
+    if fmt in ("vtt", "tsv", "asr_json", "verbose_json"):
+        segments = timed_segments(segments)   # srt is checked in segments_to_srt
     full_text = " ".join(seg["text"].replace("\n", " ") for seg in segments)
     if fmt == "vtt":
         cues = ["WEBVTT\n"]
@@ -2128,7 +2158,7 @@ def _wcp_tokens_to_words(transcription: list) -> list:
                     # attached to the previous word: a hyphen ("C" "-" "note") or an
                     # interruption ("I'm--"); keep it so the next token continues the word
                     words[-1]['word'] += stripped
-                    words[-1]['end'] = t_to
+                    words[-1]['end'] = max(words[-1]['end'], t_to)
                 continue
 
             if has_space or force_new or not words:
@@ -2142,7 +2172,8 @@ def _wcp_tokens_to_words(transcription: list) -> list:
             else:
                 # continuation token: keep it verbatim (it may start with a hyphen, "-note")
                 words[-1]['word'] += stripped
-                words[-1]['end'] = t_to
+                # a token can be timed earlier than the one before it; never let it shrink the word
+                words[-1]['end'] = max(words[-1]['end'], t_to)
                 if 'p' in tok and '_ps' in words[-1]:
                     words[-1]['_ps'].append(tok['p'])
 
