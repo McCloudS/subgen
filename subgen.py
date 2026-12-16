@@ -4110,7 +4110,7 @@ _watcher_lock = threading.Lock()
 _watcher_start_lock = threading.Lock()
 _watcher_stopped = False
 WATCH_POLL_SECONDS = 1.0  # how soon a polled folder that just changed is checked again
-_SCAN_BUDGET = 50  # folder checks per second, shared by every polled root
+_SCAN_BUDGET = 50  # folder checks per second, for each polled root
 _SCAN_MAX_SECONDS = 30.0  # longest wait for a quiet folder, unless the budget needs longer
 _MOUNTS_FILE = "/proc/self/mounts"
 _INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
@@ -4390,8 +4390,8 @@ class _FolderScanner(threading.Thread):
     serving a cached one while the listing changes. A folder that changed is checked
     again after WATCH_POLL_SECONDS, and each quiet check doubles the wait, up to _SCAN_MAX_SECONDS or
     as long as _SCAN_BUDGET checks a second take to cover every folder. Quiet folders use the whole
-    budget in a big tree, so folders that changed lately, and new ones, are checked first. Same
-    interface as the watchdog observer it replaces."""
+    budget in a big tree, so folders that changed lately, and new ones, are checked first. One
+    scanner serves one root; _FolderScanners runs them."""
 
     def __init__(self):
         super().__init__(daemon=True, name="watcher-scan")
@@ -4510,6 +4510,49 @@ class _FolderScanner(threading.Thread):
         self._stopping.set()
 
 
+class _FolderScanners:
+    """One _FolderScanner thread per root, as watchdog runs one emitter thread per root, so a root
+    on a slow share can't hold up the others. Same interface as the watchdog observer it replaces."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._scanners = []
+        self._started = self._stopped = False
+
+    def schedule(self, handler, path, recursive=True):
+        scanner = _FolderScanner()
+        scanner.schedule(handler, path)  # lists the whole root: not under the lock
+        with self._lock:
+            self._scanners.append(scanner)
+            if self._started and not self._stopped:
+                scanner.start()
+
+    def start(self):
+        with self._lock:
+            self._started = True
+            for scanner in self._scanners:
+                scanner.start()
+
+    def stop(self):
+        with self._lock:
+            self._stopped = True
+            scanners = list(self._scanners)
+        for scanner in scanners:
+            scanner.stop()
+
+    def join(self, timeout=None):
+        for scanner in list(self._scanners):
+            if scanner.ident is not None:
+                scanner.join(timeout)
+
+    def is_alive(self):
+        return any(scanner.is_alive() for scanner in list(self._scanners))
+
+    @property
+    def ident(self):
+        return 0 if self._started else None
+
+
 def _schedule_watch(path, use_events):
     """Schedule one root while holding _watcher_start_lock."""
     global _observer, _event_observer
@@ -4522,7 +4565,7 @@ def _schedule_watch(path, use_events):
             if use_events:
                 observer = _event_observer = EventObserver()
             else:
-                observer = _observer = _FolderScanner()
+                observer = _observer = _FolderScanners()
 
     # Reads and closes do not affect file settling.
     event_filter = [FileCreatedEvent, FileModifiedEvent, FileMovedEvent, FileDeletedEvent] if use_events else None

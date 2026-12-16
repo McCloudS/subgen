@@ -1062,3 +1062,26 @@ def test_folder_scanner_backs_off_quiet_folders_within_its_cap_and_budget(watche
     began = time.monotonic()
     _wait_for(lambda: len(admitted) == 2, timeout=10)
     assert time.monotonic() - began < 2 * subgen.WATCH_POLL_SECONDS + TEST_SETTLE_SECONDS + 1
+
+
+
+def test_folder_scanner_keeps_a_slow_root_from_holding_up_another(watcher, monkeypatch, tmp_path):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    big, small = tmp_path / "downloads", tmp_path / "homevideo"
+    for i in range(20):
+        (big / f"d{i}").mkdir(parents=True)
+    small.mkdir()
+
+    subgen._watch_folders((str(big), str(small)))
+    # The big root's share is busy (a large file being read): each listing there takes 3 s. A new
+    # file in the other root must not wait behind that root's listings.
+    list_folder = subgen._list_folder
+    monkeypatch.setattr(subgen, "_list_folder",
+                        lambda path: (path.startswith(str(big)) and time.sleep(3)) or list_folder(path))
+    time.sleep(0.5)
+    (small / "e01.mkv").write_bytes(b"media")
+    began = time.monotonic()
+    _wait_for(lambda: admitted, timeout=10)
+    assert time.monotonic() - began < TEST_SETTLE_SECONDS + 1.5
+    assert admitted == [str(small / "e01.mkv")]
