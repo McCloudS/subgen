@@ -1,4 +1,4 @@
-subgen_version = '2026.12.2'
+subgen_version = '2026.12.9'
 
 """
 ENVIRONMENT VARIABLES DOCUMENTATION
@@ -415,6 +415,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._queued = set()     # Tracks task IDs waiting in queue
         self._processing = set() # Tracks task IDs currently being handled
         self._lock = Lock()
+        self._seq = 0
         self._persist_path = persist_path or None
         self._persisted = {}     # path -> record, in queue order
         self._persist_warned = False
@@ -457,8 +458,11 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 task_type = item.get("type", "transcribe")
                 priority = 0 if task_type == "detect_language" else (1 if task_type == "asr" else 2)
                 
-                # PriorityQueue requires a tuple: (priority, tie_breaker, item)
-                super().put((priority, time.time(), item), block, timeout)
+                # PriorityQueue needs a strictly unique tie-breaker so dicts are never
+                # compared when consecutive puts share the same clock tick.
+                seq = self._seq
+                self._seq += 1
+                super().put((priority, seq, item), block, timeout)
                 self._queued.add(task_id)
                 rec = _persist_record(item) if self._persist_path else None
                 if rec is not None:
@@ -469,7 +473,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
 
     def get(self, block=True, timeout=None):
         # PriorityQueue returns the tuple, we want just the item
-        priority, timestamp, item = super().get(block, timeout)
+        _priority, _seq, item = super().get(block, timeout)
         with self._lock:
             task_id = item["path"]
             self._queued.discard(task_id)
@@ -724,14 +728,44 @@ _CONJUNCTIONS = frozenset({
 })
 
 def seconds_to_srt_timestamp(seconds: float) -> str:
-    millis = int(round(seconds * 1000))
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
+        return "00:00:00,000"
+    millis = max(0, int(round(seconds * 1000)))
     hours,  millis = divmod(millis, 3_600_000)
     minutes, millis = divmod(millis, 60_000)
     secs,   millis = divmod(millis, 1_000)
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
+_cue_logger = logging.getLogger(__name__)
+
+
+def _cue_millis(seconds):
+    """A cue time as the whole milliseconds the subtitle formats write: negative -> 0, not a number -> None."""
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+        return None
+    return max(0, int(round(seconds * 1000)))
+
+
+def timed_segments(segments: list) -> list:
+    """The segments that make valid timed cues: real numbers, ending after they start once rounded to milliseconds.
+
+    Zero-length, backwards, rounds-to-zero and NaN cues make some players and API clients reject the whole
+    file, so they are dropped (with a warning) instead of written. A slightly negative start is kept as 0.
+    """
+    valid = []
+    for seg in segments:
+        start, end = _cue_millis(seg.get("start")), _cue_millis(seg.get("end"))
+        if start is not None and end is not None and end > start:
+            valid.append(seg)
+    dropped = len(segments) - len(valid)
+    if dropped:
+        _cue_logger.warning("Dropped %d of %d subtitle cue(s) that did not end after they start", dropped, len(segments))
+    return valid
+
+
 def segments_to_srt(segments: list, filepath: str = None) -> str:
     """Serialise subtitle segment dicts to SRT.  Writes file if filepath given."""
+    segments = timed_segments(segments)
     lines = []
     for i, seg in enumerate(segments, start=1):
         lines.append(
@@ -752,6 +786,8 @@ def format_transcription(result, fmt: str, task: str = "transcribe") -> str:
     OpenAI: json ({"text"} only), text, srt, vtt, verbose_json.
     """
     segments = result.segments
+    if fmt in ("vtt", "tsv", "asr_json", "verbose_json"):
+        segments = timed_segments(segments)   # srt is checked in segments_to_srt
     full_text = " ".join(seg["text"].replace("\n", " ") for seg in segments)
     if fmt == "vtt":
         cues = ["WEBVTT\n"]
@@ -764,14 +800,14 @@ def format_transcription(result, fmt: str, task: str = "transcribe") -> str:
         return "\n".join(seg["text"].replace("\n", " ") for seg in segments) + "\n" if fmt == "txt" else full_text
     if fmt == "tsv":
         rows = ["start\tend\ttext"]
-        rows += [f"{round(seg['start'] * 1000)}\t{round(seg['end'] * 1000)}\t{seg['text'].replace(chr(10), ' ').replace(chr(9), ' ')}"
+        rows += [f"{_cue_millis(seg['start'])}\t{_cue_millis(seg['end'])}\t{seg['text'].replace(chr(10), ' ').replace(chr(9), ' ')}"
                  for seg in segments]
         return "\n".join(rows) + "\n"
     if fmt == "asr_json":
         return json.dumps({
             "text": full_text,
             "language": result.language,
-            "segments": [{"id": i, "start": round(seg["start"], 3), "end": round(seg["end"], 3), "text": seg["text"]}
+            "segments": [{"id": i, "start": round(max(0.0, seg["start"]), 3), "end": round(max(0.0, seg["end"]), 3), "text": seg["text"]}
                          for i, seg in enumerate(segments)],
         })
     if fmt == "json":
@@ -782,9 +818,9 @@ def format_transcription(result, fmt: str, task: str = "transcribe") -> str:
             "task": task,
             # OpenAI (and subgen main) report the language name in lowercase, e.g. "english"
             "language": lang.to_name().lower() if lang != LanguageCode.NONE else (result.language or ""),
-            "duration": round(segments[-1]["end"], 3) if segments else 0.0,
+            "duration": round(max(0.0, segments[-1]["end"]), 3) if segments else 0.0,
             "text": full_text,
-            "segments": [{"id": i, "seek": 0, "start": round(seg["start"], 3), "end": round(seg["end"], 3),
+            "segments": [{"id": i, "seek": 0, "start": round(max(0.0, seg["start"]), 3), "end": round(max(0.0, seg["end"]), 3),
                           "text": seg["text"], "tokens": [], "temperature": 0.0, "avg_logprob": 0.0,
                           "compression_ratio": 1.0, "no_speech_prob": 0.0}
                          for i, seg in enumerate(segments)],
@@ -2134,7 +2170,7 @@ def _wcp_tokens_to_words(transcription: list) -> list:
                     # attached to the previous word: a hyphen ("C" "-" "note") or an
                     # interruption ("I'm--"); keep it so the next token continues the word
                     words[-1]['word'] += stripped
-                    words[-1]['end'] = t_to
+                    words[-1]['end'] = max(words[-1]['end'], t_to)
                 continue
 
             if has_space or force_new or not words:
@@ -2148,7 +2184,8 @@ def _wcp_tokens_to_words(transcription: list) -> list:
             else:
                 # continuation token: keep it verbatim (it may start with a hyphen, "-note")
                 words[-1]['word'] += stripped
-                words[-1]['end'] = t_to
+                # a token can be timed earlier than the one before it; never let it shrink the word
+                words[-1]['end'] = max(words[-1]['end'], t_to)
                 if 'p' in tok and '_ps' in words[-1]:
                     words[-1]['_ps'].append(tok['p'])
 
@@ -2744,12 +2781,19 @@ def is_audio_file_extension(file_extension):
 def write_lrc(result, file_path):
     with open(file_path, "w", encoding="utf-8") as file:
         for segment in result.segments:
-            start = segment["start"]
-            minutes, secs = divmod(int(start), 60)
-            fraction = int((start - int(start)) * 100)
+            start_ms = _cue_millis(segment.get("start"))
+            if start_ms is None:
+                continue
+            if "end" in segment:
+                end_ms = _cue_millis(segment.get("end"))
+                if end_ms is None or end_ms <= start_ms:
+                    continue
+            centis = round(start_ms / 10)
+            minutes, rem = divmod(centis, 6000)
+            secs, fraction = divmod(rem, 100)
             # One line per cue, since some players ignore text after a newline. Wrapped subtitle
             # lines become a space, not nothing ("of\na pony" must not become "ofa pony").
-            text = " ".join(segment["text"].split())
+            text = " ".join(str(segment.get("text") or "").split())
             file.write(f"[{minutes:02d}:{secs:02d}.{fraction:02d}]{text}\n")
 
 def send_completion_webhook(source_file_path: str, subtitle_file_path: str, language: LanguageCode, task_type: str):

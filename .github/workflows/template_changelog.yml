@@ -1,0 +1,38 @@
+name: Template changelog
+
+# Keeps subgen.xml's <Date> and <Changes> (the changelog Unraid shows users, and what catduckgnaf's
+# copy of the template syncs from) filled in from the commit messages that changed the template.
+on:
+  push:
+    branches: ["main", "dev"]
+    paths:
+      - 'subgen.xml'
+
+concurrency:
+  group: template-changelog-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  changelog:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      # Skips itself when the push already edits <Changes> (its own commit, a hand-written entry, or
+      # a dev-to-main merge), so it can't loop. A push made with GITHUB_TOKEN doesn't start workflows anyway.
+      - name: Update Date and Changes
+        run: python3 .github/scripts/template_changelog.py "${{ github.event.before }}" "${{ github.sha }}"
+
+      - name: Commit and push
+        run: |
+          git diff --quiet -- subgen.xml && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add subgen.xml
+          git commit -m "Template changelog: update subgen.xml Date and Changes"
+          git push

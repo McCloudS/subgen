@@ -4,10 +4,12 @@
 <img src="icon.svg" width="200" alt="Subgen">
 
 > [!TIP]
-> **No GPU? No problem.** [mermeow](https://mermeow.com) is a hosted Bazarr Whisper provider built on Subgen. Paste one URL into Bazarr and get subtitles without running anything yourself. Free hours to try it, and it helps fund Subgen. [More below](#mermeow).
+> **No GPU? No problem.** [mermeow](https://mermeow.com) is a hosted Bazarr Whisper provider built on Subgen. Paste one URL into Bazarr and get subtitles without running anything yourself, and translate them into any language. Free hours to try it, and it helps fund Subgen. [More below](#mermeow).
 
 <details>
 <summary><strong>Updates:</strong></summary>
+
+12 Dec 2026: [mermeow](#mermeow) can now translate subtitles into any language through Bazarr's OpenAI-compatible translator, not just into English.
 
 6 Dec 2026: New `SPEECH_CHECK` (default `True`) turns off just the speech check: lines Whisper was unsure of, with no speech detected under them, are kept instead of dropped. The speech check can drop real dialogue that Silero doesn't hear, mostly whispering and short exclamations over noise; set `SPEECH_CHECK=False` if you'd rather fix a bad line than lose a real one. Loop and invented-credit removal stay on. With `DEBUG=True` every dropped line is logged with its time and text.
 
@@ -121,6 +123,7 @@ Don't have the hardware to run Whisper yourself, or don't want another container
 * **Then pay for what you need:** monthly plans from $3 (36 hours a month) or one-time packs that never expire, both through GitHub Sponsors. Big backlog? A one-time pack is unlocked all at once.
 * **Supports Subgen:** every sponsorship helps fund the time I put into this project.
 * **Same Bazarr setup:** the same Whisper provider settings as Subgen, with your mermeow URL as the endpoint, so switching between the two is just changing that one field.
+* **Translate into any language:** Whisper only translates into English. With Bazarr's OpenAI-compatible translator (Settings → Providers → Translating), mermeow also translates subtitles into Spanish, German, Japanese, Korean and other languages: paste the same mermeow URL as the API base URL. It comes with any plan or one-time pack and is charged at 0.6 seconds of your time per line, about 6 minutes for a typical episode. In my tests it beat Google Translate, most clearly in Chinese, Japanese and Korean.
 
 mermeow only works through Bazarr (no Plex, Jellyfin, Emby or Tautulli webhooks). Only the audio Bazarr sends is uploaded, and it's deleted when the job finishes. Subgen itself stays free and open source, and running it on your own hardware is still the main way to use it.
 
@@ -206,7 +209,14 @@ Each tag also has a version-pinned copy (e.g. `:2026.11.5-cuda`). Development bu
 A standalone install transcribes with faster-whisper. To use whisper.cpp instead (for example on an AMD or Intel GPU), build or install `whisper-cli` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and put it on your `PATH` or set `WHISPER_CLI_PATH`; subgen then picks it automatically (see `TRANSCRIBE_BACKEND`).
 
 ### 3. Unraid
-While Unraid doesn't have an app or template for quick install, with minor manual work, you can easily install it. See [this discussion thread](https://github.com/McCloudS/subgen/discussions/137) for pictures and steps.
+Search for **subgen** in the **Apps** tab (Community Applications) and install it. That listing is maintained by catduckgnaf in [catduck's Unraid templates](https://github.com/catduckgnaf/catduck-unraid-templates), not by this project, so it may lag behind new settings; check this README for the current variables. It's kept in sync with [`subgen.xml`](subgen.xml) in this repository. When installing, use the `latest` image with `--gpus all` in **Extra Parameters** for NVIDIA; `vulkan` with `--device /dev/dri` instead for an Intel or AMD GPU; or `cpu` without `--gpus all` for no GPU.
+
+If subgen doesn't show up in Apps, add this repository's template yourself. Open the Unraid terminal (the `>_` icon at the top right) and run:
+```sh
+f=/boot/config/plugins/dockerMan/templates-user/my-subgen.xml
+[ -e "$f" ] && echo "You already have a subgen template ($f); rename or remove it first." || wget -qO "$f" https://raw.githubusercontent.com/McCloudS/subgen/main/subgen.xml
+```
+Then go to **Docker**, **Add Container**, and pick **subgen** under **User templates** in the **Template** list. (The check stops it from overwriting the settings of a subgen container you already have.) For pictures and the fully manual steps, see [this discussion thread](https://github.com/McCloudS/subgen/discussions/137).
 
 ---
 

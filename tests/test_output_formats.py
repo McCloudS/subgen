@@ -37,6 +37,19 @@ class TestFormatTranscription:
         out = subgen.format_transcription(RESULT, "srt")
         assert out.startswith("1\n00:00:00,000 --> 00:00:01,500\nHello there,\nGeneral Kenobi.\n")
 
+    def test_srt_timestamp_clamps_negative_and_non_finite_to_zero(self):
+        assert subgen.seconds_to_srt_timestamp(-0.5) == "00:00:00,000"
+        assert subgen.seconds_to_srt_timestamp(-0.001) == "00:00:00,000"
+        assert subgen.seconds_to_srt_timestamp(float("nan")) == "00:00:00,000"
+        assert subgen.seconds_to_srt_timestamp(float("inf")) == "00:00:00,000"
+
+        res = subgen.TranscriptionResult(
+            segments=[{"start": -0.25, "end": 1.25, "text": "Lead-in line."}],
+            language="en",
+        )
+        assert subgen.format_transcription(res, "srt").startswith("1\n00:00:00,000 --> 00:00:01,250\n")
+        assert "00:00:00.000 --> 00:00:01.250\nLead-in line." in subgen.format_transcription(res, "vtt")
+
     def test_vtt(self):
         out = subgen.format_transcription(RESULT, "vtt")
         assert out.startswith("WEBVTT\n")
@@ -146,3 +159,106 @@ def test_lrc_joins_wrapped_lines_with_a_space(tmp_path):
     subgen.write_lrc(RESULT, str(path))
     lines = path.read_text(encoding="utf-8").splitlines()
     assert lines == ["[00:00.00]Hello there, General Kenobi.", "[00:02.00]You are a bold one."]
+
+
+class TestCueTiming:
+    """Issue #426: every timed cue must end after it starts, once rounded to milliseconds."""
+
+    BAD = [
+        {"start": 0.1, "end": 0.8, "text": "Valid cue"},
+        {"start": 1.0, "end": 1.0, "text": "Zero duration"},
+        {"start": 2.0, "end": 1.9, "text": "Reversed interval"},
+        {"start": 3.0001, "end": 3.0004, "text": "Rounds to zero"},
+        {"start": -2.0, "end": -1.0, "text": "Entirely negative"},
+        {"start": float("nan"), "end": 5.0, "text": "Not a number"},
+        {"start": 4.0, "end": 5.0, "text": "Another valid cue"},
+    ]
+
+    @staticmethod
+    def _ms(ts):
+        h, m, rest = ts.replace(".", ",").split(":")
+        s, milli = rest.split(",")
+        return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(milli)
+
+    def _intervals(self, text):
+        return [tuple(self._ms(t) for t in line.split(" --> ")) for line in text.splitlines() if " --> " in line]
+
+    def test_srt_drops_invalid_cues_and_renumbers(self, caplog):
+        out = subgen.segments_to_srt(self.BAD)
+        assert all(end > start for start, end in self._intervals(out))
+        assert "Valid cue" in out and "Another valid cue" in out and "NaN" not in out
+        for bad in ("Zero duration", "Reversed interval", "Rounds to zero", "Entirely negative", "Not a number"):
+            assert bad not in out
+        assert out.startswith("1\n") and "\n2\n00:00:04,000 --> 00:00:05,000\nAnother valid cue" in out
+        assert "Dropped 5 of 7" in caplog.text
+
+    def test_vtt_tsv_and_json_drop_invalid_cues(self):
+        res = subgen.TranscriptionResult(segments=self.BAD, language="en")
+        assert all(end > start for start, end in self._intervals(subgen.format_transcription(res, "vtt")))
+        tsv = subgen.format_transcription(res, "tsv").splitlines()[1:]
+        assert len(tsv) == 2 and all(int(r.split("\t")[1]) > int(r.split("\t")[0]) for r in tsv)
+        for fmt in ("asr_json", "verbose_json"):
+            segs = json.loads(subgen.format_transcription(res, fmt))["segments"]
+            assert [s["text"] for s in segs] == ["Valid cue", "Another valid cue"]
+
+    def test_slightly_negative_start_is_kept(self):
+        out = subgen.segments_to_srt([{"start": -0.25, "end": 1.25, "text": "Lead-in line."}])
+        assert out.startswith("1\n00:00:00,000 --> 00:00:01,250\nLead-in line.")
+
+    def test_all_valid_output_unchanged(self):
+        segs = [{"start": 0.0, "end": 1.5, "text": "a"}, {"start": 1.5, "end": 2.0, "text": "b"}]
+        assert subgen.segments_to_srt(segs) == "1\n00:00:00,000 --> 00:00:01,500\na\n\n2\n00:00:01,500 --> 00:00:02,000\nb\n"
+
+    def test_backwards_token_does_not_shrink_word(self):
+        raw = [{
+            "text": " Testing", "offsets": {"from": 900, "to": 1200},
+            "tokens": [
+                {"text": " Test", "offsets": {"from": 1000, "to": 1200}},
+                {"text": "ing", "offsets": {"from": 900, "to": 1000}},
+            ],
+        }]
+        assert subgen._wcp_tokens_to_words(raw) == [{"word": "Testing", "start": 1.0, "end": 1.2}]
+
+    def test_backwards_token_after_hyphen_does_not_shrink_word(self):
+        raw = [{
+            "text": " C-", "offsets": {"from": 0, "to": 800},
+            "tokens": [
+                {"text": " C", "offsets": {"from": 0, "to": 800}},
+                {"text": "-", "offsets": {"from": 100, "to": 200}},
+            ],
+        }]
+        assert subgen._wcp_tokens_to_words(raw)[0]["end"] == 0.8
+
+    def test_write_lrc_clamps_negative_skips_invalid_and_rolls_over(self, tmp_path):
+        res = subgen.TranscriptionResult(
+            segments=[
+                {"start": -0.25, "end": 1.25, "text": "Lead-in\nline."},
+                {"start": 59.999, "end": 62.0, "text": "Rollover"},
+                {"start": float("nan"), "end": 2.0, "text": "NaN cue"},
+                {"start": float("inf"), "end": 3.0, "text": "Inf cue"},
+                {"start": None, "end": 4.0, "text": "None cue"},
+                {"start": True, "end": 5.0, "text": "Bool cue"},
+                {"start": 2.0, "end": 1.0, "text": "Reversed cue"},
+                {"start": -2.0, "end": -1.0, "text": "Negative cue"},
+            ],
+            language="en",
+        )
+        path = tmp_path / "clamped.lrc"
+        subgen.write_lrc(res, str(path))
+        assert path.read_text(encoding="utf-8").splitlines() == [
+            "[00:00.00]Lead-in line.",
+            "[01:00.00]Rollover",
+        ]
+
+    def test_tsv_and_json_clamp_negative_lead_in_start(self):
+        res = subgen.TranscriptionResult(
+            segments=[{"start": -0.25, "end": 1.25, "text": "Lead-in line."}],
+            language="en",
+        )
+        tsv_row = subgen.format_transcription(res, "tsv").splitlines()[1]
+        assert tsv_row == "0\t1250\tLead-in line."
+        asr = json.loads(subgen.format_transcription(res, "asr_json"))
+        assert asr["segments"][0]["start"] == 0.0 and asr["segments"][0]["end"] == 1.25
+        verbose = json.loads(subgen.format_transcription(res, "verbose_json"))
+        assert verbose["segments"][0]["start"] == 0.0 and verbose["segments"][0]["end"] == 1.25
+        assert verbose["duration"] == 1.25
