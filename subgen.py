@@ -1690,13 +1690,15 @@ def get_audio_start_time(video_path: str) -> float:
             return 0.0
         
         data = json.loads(result.stdout)
-        streams = data.get('streams', [])
-        if streams:
-            start_time = float(streams[0].get('start_time', 0))
-            if start_time > 0.1:  # only apply for significant offsets
-                logging.info(f"Detected audio start_time offset: {start_time:.3f}s for {os.path.basename(video_path)}")
-                return start_time
-    except (subprocess.TimeoutExpired, json.JSONDecodeError, ValueError, OSError) as e:
+        streams = data.get('streams')
+        if isinstance(streams, list) and streams and isinstance(streams[0], dict):
+            raw_start = streams[0].get('start_time', 0)
+            if not isinstance(raw_start, bool) and raw_start is not None:
+                start_time = float(raw_start)
+                if math.isfinite(start_time) and start_time > 0.1:  # only apply for significant offsets
+                    logging.info(f"Detected audio start_time offset: {start_time:.3f}s for {os.path.basename(video_path)}")
+                    return start_time
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, ValueError, TypeError, OSError) as e:
         logging.debug(f"Could not detect audio start_time for {video_path}: {e}")
     
     return 0.0
@@ -1711,11 +1713,16 @@ def apply_timestamp_offset(result: TranscriptionResult, offset: float) -> None:
     prepended by Bazarr). Whisper ignores that silence, so its timestamps
     are 'offset' seconds early relative to the container.
     """
-    if offset <= 0:
+    if isinstance(offset, bool) or not isinstance(offset, (int, float)) or not math.isfinite(offset) or offset <= 0:
         return
     for seg in result.segments:
-        seg["start"] += offset
-        seg["end"]   += offset
+        if not isinstance(seg, dict):
+            continue
+        start, end = seg.get("start"), seg.get("end")
+        if isinstance(start, (int, float)) and not isinstance(start, bool) and math.isfinite(start):
+            seg["start"] = start + offset
+        if isinstance(end, (int, float)) and not isinstance(end, bool) and math.isfinite(end):
+            seg["end"] = end + offset
     logging.info(f"Applied +{offset:.3f}s timestamp offset to {len(result.segments)} segments")
 
 
