@@ -788,14 +788,14 @@ def format_transcription(result, fmt: str, task: str = "transcribe") -> str:
         return "\n".join(seg["text"].replace("\n", " ") for seg in segments) + "\n" if fmt == "txt" else full_text
     if fmt == "tsv":
         rows = ["start\tend\ttext"]
-        rows += [f"{round(seg['start'] * 1000)}\t{round(seg['end'] * 1000)}\t{seg['text'].replace(chr(10), ' ').replace(chr(9), ' ')}"
+        rows += [f"{_cue_millis(seg['start'])}\t{_cue_millis(seg['end'])}\t{seg['text'].replace(chr(10), ' ').replace(chr(9), ' ')}"
                  for seg in segments]
         return "\n".join(rows) + "\n"
     if fmt == "asr_json":
         return json.dumps({
             "text": full_text,
             "language": result.language,
-            "segments": [{"id": i, "start": round(seg["start"], 3), "end": round(seg["end"], 3), "text": seg["text"]}
+            "segments": [{"id": i, "start": round(max(0.0, seg["start"]), 3), "end": round(max(0.0, seg["end"]), 3), "text": seg["text"]}
                          for i, seg in enumerate(segments)],
         })
     if fmt == "json":
@@ -806,9 +806,9 @@ def format_transcription(result, fmt: str, task: str = "transcribe") -> str:
             "task": task,
             # OpenAI (and subgen main) report the language name in lowercase, e.g. "english"
             "language": lang.to_name().lower() if lang != LanguageCode.NONE else (result.language or ""),
-            "duration": round(segments[-1]["end"], 3) if segments else 0.0,
+            "duration": round(max(0.0, segments[-1]["end"]), 3) if segments else 0.0,
             "text": full_text,
-            "segments": [{"id": i, "seek": 0, "start": round(seg["start"], 3), "end": round(seg["end"], 3),
+            "segments": [{"id": i, "seek": 0, "start": round(max(0.0, seg["start"]), 3), "end": round(max(0.0, seg["end"]), 3),
                           "text": seg["text"], "tokens": [], "temperature": 0.0, "avg_logprob": 0.0,
                           "compression_ratio": 1.0, "no_speech_prob": 0.0}
                          for i, seg in enumerate(segments)],
@@ -2769,12 +2769,19 @@ def is_audio_file_extension(file_extension):
 def write_lrc(result, file_path):
     with open(file_path, "w", encoding="utf-8") as file:
         for segment in result.segments:
-            start = segment["start"]
-            minutes, secs = divmod(int(start), 60)
-            fraction = int((start - int(start)) * 100)
+            start_ms = _cue_millis(segment.get("start"))
+            if start_ms is None:
+                continue
+            if "end" in segment:
+                end_ms = _cue_millis(segment.get("end"))
+                if end_ms is None or end_ms <= start_ms:
+                    continue
+            centis = round(start_ms / 10)
+            minutes, rem = divmod(centis, 6000)
+            secs, fraction = divmod(rem, 100)
             # One line per cue, since some players ignore text after a newline. Wrapped subtitle
             # lines become a space, not nothing ("of\na pony" must not become "ofa pony").
-            text = " ".join(segment["text"].split())
+            text = " ".join(str(segment.get("text") or "").split())
             file.write(f"[{minutes:02d}:{secs:02d}.{fraction:02d}]{text}\n")
 
 def send_completion_webhook(source_file_path: str, subtitle_file_path: str, language: LanguageCode, task_type: str):
