@@ -96,6 +96,20 @@ class TestBoolAndEquality:
     def test_valid_language_not_equal_to_none(self):
         assert LanguageCode.ENGLISH != LanguageCode.NONE
 
+    def test_string_equality_matches_codes_and_names(self):
+        assert LanguageCode.ENGLISH == "en"
+        assert LanguageCode.ENGLISH == "eng"
+        assert LanguageCode.ENGLISH == "English"
+        assert LanguageCode.ENGLISH == "EN"
+        assert LanguageCode.GERMAN == "Deutsch"
+        assert "en" == LanguageCode.ENGLISH
+
+    def test_string_equality_rejects_mismatches_and_none(self):
+        assert LanguageCode.ENGLISH != "fr"
+        assert LanguageCode.ENGLISH != "zz"
+        assert LanguageCode.NONE != "zz"
+        assert LanguageCode.NONE != ""
+
 
 class TestIsValidLanguage:
     def test_valid_iso(self):
@@ -116,3 +130,29 @@ class TestEnumConsistency:
             assert code is not None and len(code) > 0, (
                 f"{lang.name} is missing an ISO 639-1 code"
             )
+
+
+class TestNormalizationAndTypeGuards:
+    def test_from_iso_639_2_handles_case_whitespace_and_non_str(self):
+        assert LanguageCode.from_iso_639_2("ENG") == LanguageCode.ENGLISH
+        assert LanguageCode.from_iso_639_2(" fre ") == LanguageCode.FRENCH
+        assert LanguageCode.from_iso_639_2(None) == LanguageCode.NONE
+        assert LanguageCode.from_iso_639_2(123) == LanguageCode.NONE
+        assert LanguageCode.from_iso_639_2("") == LanguageCode.NONE
+
+    def test_from_iso_639_1_handles_case_whitespace_and_non_str(self):
+        assert LanguageCode.from_iso_639_1("EN") == LanguageCode.ENGLISH
+        assert LanguageCode.from_iso_639_1(" en ") == LanguageCode.ENGLISH
+        assert LanguageCode.from_iso_639_1(None) == LanguageCode.NONE
+        assert LanguageCode.from_iso_639_1(123) == LanguageCode.NONE
+        assert LanguageCode.from_iso_639_1("") == LanguageCode.NONE
+
+    def test_from_name_handles_whitespace_and_non_str(self):
+        assert LanguageCode.from_name("  English  ") == LanguageCode.ENGLISH
+        assert LanguageCode.from_name(None) == LanguageCode.NONE
+        assert LanguageCode.from_name(123) == LanguageCode.NONE
+        assert LanguageCode.from_name("") == LanguageCode.NONE
+
+    def test_from_string_handles_non_str_and_enum(self):
+        assert LanguageCode.from_string(123) == LanguageCode.NONE
+        assert LanguageCode.from_string(LanguageCode.ENGLISH) == LanguageCode.ENGLISH

@@ -116,37 +116,59 @@ class LanguageCode(Enum):
 
     @staticmethod
     def from_iso_639_1(code):
+        if not isinstance(code, str):
+            return LanguageCode.NONE
+        norm = code.strip().lower()
+        if not norm:
+            return LanguageCode.NONE
         for lang in LanguageCode:
-            if lang.iso_639_1 == code:
+            if lang is LanguageCode.NONE:
+                continue
+            if lang.iso_639_1 == norm:
                 return lang
         return LanguageCode.NONE
 
     @staticmethod
     def from_iso_639_2(code):
+        if not isinstance(code, str):
+            return LanguageCode.NONE
+        norm = code.strip().lower()
+        if not norm:
+            return LanguageCode.NONE
         for lang in LanguageCode:
-            if lang.iso_639_2_t == code or lang.iso_639_2_b == code:
+            if lang is LanguageCode.NONE:
+                continue
+            if lang.iso_639_2_t == norm or lang.iso_639_2_b == norm:
                 return lang
         return LanguageCode.NONE
 
     @staticmethod
-    def from_name(name : str):
+    def from_name(name: str):
         """Convert a language name (either English or native) to LanguageCode enum."""
+        if not isinstance(name, str):
+            return LanguageCode.NONE
+        norm = name.strip().lower()
+        if not norm:
+            return LanguageCode.NONE
         for lang in LanguageCode:
             if lang.name_en is None or lang.name_native is None:
                 continue
-            if lang.name_en.lower() == name.lower() or lang.name_native.lower() == name.lower():
+            if lang.name_en.lower() == norm or lang.name_native.lower() == norm:
                 return lang
         return LanguageCode.NONE
 
-
-    @staticmethod    
+    @staticmethod
     def from_string(value: str):
         """
         Convert a string to a LanguageCode instance. Matches on ISO codes, English name, or native name.
         """
-        if value is None:
+        if isinstance(value, LanguageCode):
+            return value
+        if not isinstance(value, str):
             return LanguageCode.NONE
         value = value.strip().lower()
+        if not value:
+            return LanguageCode.NONE
         for lang in LanguageCode:
             if lang is LanguageCode.NONE:
                 continue
@@ -193,7 +215,10 @@ class LanguageCode(Enum):
             # If compared to None, return False unless self is None
             return self.iso_639_1 is None
         if isinstance(other, str):  # Allow comparison with a string
-            return self.value == LanguageCode.from_string(other)
+            return (
+                self is not LanguageCode.NONE
+                and self is LanguageCode.from_string(other)
+            )
         if isinstance(other, LanguageCode):
             # Normal comparison for LanguageCode instances
             return self.iso_639_1 == other.iso_639_1
