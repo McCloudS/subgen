@@ -228,3 +228,37 @@ class TestCueTiming:
             ],
         }]
         assert subgen._wcp_tokens_to_words(raw)[0]["end"] == 0.8
+
+    def test_write_lrc_clamps_negative_skips_invalid_and_rolls_over(self, tmp_path):
+        res = subgen.TranscriptionResult(
+            segments=[
+                {"start": -0.25, "end": 1.25, "text": "Lead-in\nline."},
+                {"start": 59.999, "end": 62.0, "text": "Rollover"},
+                {"start": float("nan"), "end": 2.0, "text": "NaN cue"},
+                {"start": float("inf"), "end": 3.0, "text": "Inf cue"},
+                {"start": None, "end": 4.0, "text": "None cue"},
+                {"start": True, "end": 5.0, "text": "Bool cue"},
+                {"start": 2.0, "end": 1.0, "text": "Reversed cue"},
+                {"start": -2.0, "end": -1.0, "text": "Negative cue"},
+            ],
+            language="en",
+        )
+        path = tmp_path / "clamped.lrc"
+        subgen.write_lrc(res, str(path))
+        assert path.read_text(encoding="utf-8").splitlines() == [
+            "[00:00.00]Lead-in line.",
+            "[01:00.00]Rollover",
+        ]
+
+    def test_tsv_and_json_clamp_negative_lead_in_start(self):
+        res = subgen.TranscriptionResult(
+            segments=[{"start": -0.25, "end": 1.25, "text": "Lead-in line."}],
+            language="en",
+        )
+        tsv_row = subgen.format_transcription(res, "tsv").splitlines()[1]
+        assert tsv_row == "0\t1250\tLead-in line."
+        asr = json.loads(subgen.format_transcription(res, "asr_json"))
+        assert asr["segments"][0]["start"] == 0.0 and asr["segments"][0]["end"] == 1.25
+        verbose = json.loads(subgen.format_transcription(res, "verbose_json"))
+        assert verbose["segments"][0]["start"] == 0.0 and verbose["segments"][0]["end"] == 1.25
+        assert verbose["duration"] == 1.25
