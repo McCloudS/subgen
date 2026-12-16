@@ -4159,6 +4159,8 @@ _SCAN_MAX_SECONDS = 30.0  # longest wait for a quiet folder, unless the budget n
 _MOUNTS_FILE = "/proc/self/mounts"
 _INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
 _inotify_folders = 0  # folders of the roots already chosen for events; reset by stop_watching()
+_event_watches = {}  # events root -> its watchdog watch; reset by stop_watching()
+_unwatched_folders = {}  # events root -> folders watchdog could not add an inotify watch for
 # Use events only on known local filesystems. Other mounts can miss remote changes.
 _LOCAL_FILESYSTEMS = frozenset({
     "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "bcachefs", "tmpfs",
@@ -4233,7 +4235,7 @@ def _watch_backend(path, mode, mounts):
     # The polling observer follows symlinked folders but recursive inotify does not.
     # watchdog also skips folders silently once the inotify watch limit is reached, so keep
     # a tree on polling when it would use over half the limit (roots share one limit).
-    # This is checked only here; folders added past the limit later are not detected.
+    # Folders added past the limit later are caught by _InotifyLimitHandler.
     limit = _inotify_watch_limit()
     symlinked, folders = _scan_tree(path, limit // 2 - _inotify_folders if limit else float("inf"))
     if symlinked:
@@ -4619,9 +4621,9 @@ def _schedule_watch(path, use_events):
     try:
         handler = NewFileHandler()
         if use_events:
-            observer.schedule(handler, path, recursive=True, event_filter=event_filter)
+            watch = observer.schedule(handler, path, recursive=True, event_filter=event_filter)
         else:
-            observer.schedule(handler, path, recursive=True)
+            watch = observer.schedule(handler, path, recursive=True)
         if created:
             observer.start()
         scheduled = True
@@ -4631,6 +4633,8 @@ def _schedule_watch(path, use_events):
             if not stopped:
                 if scheduled:
                     _watched_roots.add(path)
+                    if use_events:
+                        _event_watches[path] = watch
                 elif created:
                     if _event_observer is observer:
                         _event_observer = None
@@ -4639,6 +4643,63 @@ def _schedule_watch(path, use_events):
         if stopped or (created and not scheduled):
             _stop_observer_nonblocking(observer)
     return not stopped
+
+
+class _InotifyLimitHandler(logging.Handler):
+    """When a folder added to an events root later can't get an inotify watch, watchdog logs
+    "Unable to watch <folder>: inotify watch limit reached" and carries on, so files written there
+    would be missed. Move that root to polling."""
+
+    def emit(self, record):
+        args = record.args
+        if not (isinstance(record.msg, str) and record.msg.startswith("Unable to watch")
+                and isinstance(args, tuple) and len(args) == 2
+                and getattr(args[1], "errno", None) in (errno.ENOSPC, errno.EMFILE)):
+            return
+        folder = os.fsdecode(args[0])
+        with _watcher_lock:
+            root = next((r for r in _event_watches if _within_watch_root(folder, r)), None)
+            if root is None:
+                return
+            first = root not in _unwatched_folders
+            _unwatched_folders.setdefault(root, set()).add(folder)
+        if first:
+            threading.Thread(target=_poll_instead, args=(root,), daemon=True, name="watcher-repoll").start()
+
+
+logging.getLogger("watchdog.observers.inotify").addHandler(_InotifyLimitHandler())
+
+
+def _poll_instead(root):
+    """Poll an events root that outgrew the inotify watch limit, then drop its events watch."""
+    with _watcher_start_lock:
+        with _watcher_lock:
+            watch, observer = _event_watches.get(root), _event_observer
+        if watch is None or observer is None:
+            return
+        logging.warning(f"{root} now has more folders than fs.inotify.max_user_watches allows, polling it. "
+                        f"Raise fs.inotify.max_user_watches to watch it with events after a restart.")
+        try:
+            if not _schedule_watch(root, False):  # events keep covering the rest during the first listing
+                return
+        except (OSError, RuntimeError) as e:
+            logging.warning(f"Cannot poll {root}: {e}. Folders in it without an inotify watch are not watched.")
+            return
+        try:
+            observer.unschedule(watch)  # joins the emitter, so no more folders fail after this
+        except Exception:
+            logging.debug(f"Events watch for {root} was already gone", exc_info=True)
+        with _watcher_lock:
+            _event_watches.pop(root, None)
+            folders = _unwatched_folders.pop(root, set())
+        # Files written to those folders before the scanner listed them were never reported. One
+        # reported twice (nested folders, or seen by the scanner too) is merged by the settle worker.
+        handler = NewFileHandler()
+        for top in folders:
+            for folder, _, files in os.walk(top):
+                for name in files:
+                    handler.on_created(FileCreatedEvent(os.path.join(folder, name)))
+        logging.info(f"Watching for new files in {root} (polling, inotify watch limit reached)")
 
 
 def _watch_folders(paths):
@@ -4715,6 +4776,8 @@ def stop_watching():
         _admit_jobs = None
         _admit_threads = []
         _watched_roots.clear()
+        _event_watches.clear()
+        _unwatched_folders.clear()
         _inotify_folders = 0
         _settle_stop.set()
     try:

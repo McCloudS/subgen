@@ -909,6 +909,47 @@ def test_event_watched_roots_share_the_inotify_limit(watcher, monkeypatch, tmp_p
         in caplog.messages
 
 
+def test_events_root_that_outgrows_the_inotify_limit_moves_to_polling(watcher, monkeypatch, tmp_path, caplog):
+    inotify_c = pytest.importorskip("watchdog.observers.inotify_c")
+    monkeypatch.setenv("WATCH_MODE", "events")
+    caplog.set_level(logging.INFO)
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    root = tmp_path / "library"
+    (root / "old").mkdir(parents=True)
+    existing = root / "old" / "existing.mkv"
+    existing.write_bytes(b"x")
+    subgen._watch_folders((str(root),))
+    observer = subgen._event_observer
+    assert str(root) in subgen._event_watches
+
+    # From now on the kernel refuses watches for the new season folder and anything below it,
+    # as it does once fs.inotify.max_user_watches is used up. watchdog logs it and carries on.
+    full = os.fsencode(root / "season")
+    real_add_callback = inotify_c.InotifyFD.add_callback
+
+    def add_callback(self, path, *args):
+        if path == full or path.startswith(full + b"/"):
+            raise OSError(errno.ENOSPC, "inotify watch limit reached")
+        return real_add_callback(self, path, *args)
+
+    monkeypatch.setattr(inotify_c.InotifyFD, "add_callback", add_callback)
+    extras = root / "season" / "extras"
+    extras.mkdir(parents=True)
+    early = extras / "e01.mkv"  # written before the root moves to polling
+    early.write_bytes(b"x")
+    _wait_for(lambda: f"Watching for new files in {root} (polling, inotify watch limit reached)" in caplog.messages)
+    late = root / "season" / "e02.mkv"
+    late.write_bytes(b"x")
+
+    _wait_for(lambda: {str(early), str(late)} <= set(admitted), timeout=TEST_SETTLE_SECONDS + 5)
+    assert "now has more folders than fs.inotify.max_user_watches allows" in caplog.text
+    assert subgen._event_observer is observer and not observer.emitters
+    assert str(root) not in subgen._event_watches and str(root) in subgen._watched_roots
+    time.sleep(TEST_SETTLE_SECONDS * 2)
+    assert sorted(admitted) == sorted([str(early), str(late)])  # each once; the existing file isn't reported
+
+
 def test_roots_that_cannot_be_watched_do_not_stop_later_roots(watcher, monkeypatch, tmp_path, caplog):
     from watchdog.observers.api import BaseObserver
 
