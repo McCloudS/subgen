@@ -1,4 +1,4 @@
-subgen_version = '2026.12.11'
+subgen_version = '2026.12.12'
 
 """
 ENVIRONMENT VARIABLES DOCUMENTATION
@@ -2508,7 +2508,7 @@ class _WhisperServer:
 _wcp_servers_idle = []          # started servers not handling a job
 _wcp_servers_count = 0          # started servers, busy or idle
 _wcp_servers_lock = Lock()
-_wcp_server_failed_at = 0.0
+_wcp_server_failed_at = None  # monotonic time of the last failed start; None if none failed
 
 
 def _checkout_whisper_server(model_path: str):
@@ -2523,7 +2523,8 @@ def _checkout_whisper_server(model_path: str):
             server.stop()
             _wcp_servers_count -= 1
         if (_wcp_servers_count >= max(1, concurrent_transcriptions)
-                or time.monotonic() - _wcp_server_failed_at < _WCP_SERVER_RETRY_SECONDS):
+                or (_wcp_server_failed_at is not None
+                    and time.monotonic() - _wcp_server_failed_at < _WCP_SERVER_RETRY_SECONDS)):
             return None
         _wcp_servers_count += 1
     server = _WhisperServer(model_path)

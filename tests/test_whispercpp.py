@@ -378,7 +378,7 @@ def fake_server(wcp, monkeypatch):
     monkeypatch.setattr(subgen, "whisper_cpp_server", True)
     monkeypatch.setattr(subgen, "concurrent_transcriptions", 1)
     monkeypatch.setattr(subgen, "speech_check", False)
-    monkeypatch.setattr(subgen, "_wcp_server_failed_at", 0.0)
+    monkeypatch.setattr(subgen, "_wcp_server_failed_at", None)
     monkeypatch.setattr(subgen, "_wcp_servers_idle", [])
     monkeypatch.setattr(subgen, "_wcp_servers_count", 0)
     cli = _fake_run_writing({"result": {"language": "de"}, "transcription": [
@@ -470,6 +470,12 @@ class TestWhisperServer:
         assert subgen.stop_whisper_servers() == 1
         assert proc.poll() is not None and subgen._wcp_servers_count == 0
 
+    def test_starts_on_a_machine_booted_minutes_ago(self, fake_server, monkeypatch):
+        # time.monotonic() counts from boot: a fresh VM or CI runner must not look like a recent failed start
+        monkeypatch.setattr(subgen.time, "monotonic", lambda: 60.0)
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        assert len(fake_server.starts()) == 1 and fake_server.cli.calls == []
+
     def test_off_by_default_uses_cli(self, fake_server, monkeypatch):
         monkeypatch.setattr(subgen, "whisper_cpp_server", False)
         subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
@@ -487,7 +493,7 @@ class TestRealWhisperServer:
         monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: os.environ["WHISPER_CPP_TEST_MODEL"])
         monkeypatch.setattr(subgen, "whisper_cpp_device", "")
         monkeypatch.setattr(subgen, "vad_filter", False)
-        monkeypatch.setattr(subgen, "_wcp_server_failed_at", 0.0)
+        monkeypatch.setattr(subgen, "_wcp_server_failed_at", None)
         monkeypatch.setattr(subgen, "_wcp_servers_idle", [])
         monkeypatch.setattr(subgen, "_wcp_servers_count", 0)
         with open(os.environ["WHISPER_CPP_TEST_AUDIO"], "rb") as f:
