@@ -39,6 +39,7 @@ def wcp(monkeypatch, tmp_path):
     monkeypatch.setattr(subgen, "whisper_cpp_device", "")
     monkeypatch.setattr(subgen, "vad_filter", False)
     monkeypatch.setattr(subgen, "_whispercpp_last_device", None)
+    monkeypatch.setattr(subgen, "whisper_cpp_server", False)  # whisper-cli unless a test opts in
     return tmp_path
 
 
@@ -476,7 +477,16 @@ class TestWhisperServer:
         subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
         assert len(fake_server.starts()) == 1 and fake_server.cli.calls == []
 
-    def test_off_by_default_uses_cli(self, fake_server, monkeypatch):
+    def test_missing_server_binary_uses_cli_quietly(self, fake_server, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "whisper_server_path", "")
+        monkeypatch.setattr(subgen.shutil, "which", lambda name: None)
+        monkeypatch.setattr(subgen, "_wcp_server_missing_logged", False)
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "b.wav")
+        assert len(fake_server.cli.calls) == 2 and subgen._wcp_server_failed_at is None
+        assert caplog.text.count("whisper-server not found") == 1 and "did not start" not in caplog.text
+
+    def test_turned_off_uses_cli(self, fake_server, monkeypatch):
         monkeypatch.setattr(subgen, "whisper_cpp_server", False)
         subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
         assert fake_server.starts() == [] and len(fake_server.cli.calls) == 1

@@ -1,4 +1,4 @@
-subgen_version = '2026.12.12'
+subgen_version = '2026.12.13'
 
 """
 ENVIRONMENT VARIABLES DOCUMENTATION
@@ -182,7 +182,8 @@ whisper_cpp_repo = os.getenv('WHISPER_CPP_REPO', '')
 whisper_cli_path = os.getenv('WHISPER_CLI_PATH', 'whisper-cli')
 # Keep the whisper.cpp model loaded in a long-running whisper-server instead of starting whisper-cli
 # (and loading the model) for every job. CLEAR_VRAM_ON_COMPLETE then decides whether it stops when idle.
-whisper_cpp_server = convert_to_bool(os.getenv('WHISPER_CPP_SERVER', False))
+# On by default; installs without a whisper-server binary use whisper-cli as before.
+whisper_cpp_server = convert_to_bool(os.getenv('WHISPER_CPP_SERVER', True))
 whisper_server_path = os.getenv('WHISPER_SERVER_PATH', '')
 # whisper.cpp GPU selection: '' = first GPU (automatic), a number = that GPU (-dev N), 'cpu' = no GPU (-ng).
 # Deliberately separate from TRANSCRIBE_DEVICE, which defaults to 'cpu' for faster-whisper and is set to
@@ -2382,14 +2383,15 @@ _WCP_LANGUAGE_NAMES = {'slovenian': 'sl', 'myanmar': 'my'}
 
 
 def _whisper_server_binary() -> str:
+    """Path to whisper-server, or '' when there is none (a standalone install with only whisper-cli)."""
     if whisper_server_path:
-        return shutil.which(whisper_server_path) or whisper_server_path
+        return shutil.which(whisper_server_path) or (whisper_server_path if os.path.isfile(whisper_server_path) else '')
     cli = shutil.which(whisper_cli_path)
     if cli:
         beside = os.path.join(os.path.dirname(os.path.realpath(cli)), 'whisper-server')
         if os.path.isfile(beside):
             return beside
-    return shutil.which('whisper-server') or 'whisper-server'
+    return shutil.which('whisper-server') or ''
 
 
 def _whisper_server_language(name: str) -> str:
@@ -2561,9 +2563,18 @@ def stop_whisper_servers() -> int:
     return len(servers)
 
 
+_wcp_server_missing_logged = False
+
+
 def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int):
     """Run one request on a whisper-server; None if no server is available (use whisper-cli)."""
+    global _wcp_server_missing_logged
     if not whisper_cpp_server:
+        return None
+    if not _whisper_server_binary():
+        if not _wcp_server_missing_logged:
+            _wcp_server_missing_logged = True
+            logging.info("whisper-server not found (WHISPER_SERVER_PATH); using whisper-cli, which loads the model for every job")
         return None
     model_path = _ensure_whispercpp_model()
     server = _checkout_whisper_server(model_path)
@@ -2578,7 +2589,8 @@ def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int):
 def preload_whisper_server() -> None:
     """With WHISPER_CPP_SERVER on and CLEAR_VRAM_ON_COMPLETE off, load the model at startup so even the
     first job doesn't wait for it."""
-    if not (whisper_cpp_server and transcribe_backend == 'whispercpp' and not clear_vram_on_complete):
+    if not (whisper_cpp_server and transcribe_backend == 'whispercpp' and not clear_vram_on_complete
+            and _whisper_server_binary()):
         return
     try:
         server = _checkout_whisper_server(_ensure_whispercpp_model())
@@ -4957,7 +4969,7 @@ if __name__ == "__main__":
         cli = shutil.which(whisper_cli_path) or whisper_cli_path
         reason = "auto: whisper-cli found" if os.getenv('TRANSCRIBE_BACKEND', 'auto').strip().lower() in ('', 'auto') else "TRANSCRIBE_BACKEND"
         logging.info(f"Backend: whisper.cpp ({reason}, {cli}), GPU: {whisper_cpp_device or 'auto'}, Model: {whisper_cpp_model or whisper_model}")
-        if whisper_cpp_server:
+        if whisper_cpp_server and _whisper_server_binary():
             keep = "kept loaded" if not clear_vram_on_complete else f"unloaded after {model_cleanup_delay}s idle (CLEAR_VRAM_ON_COMPLETE)"
             logging.info(f"WHISPER_CPP_SERVER: model loaded once in whisper-server ({_whisper_server_binary()}), {keep}")
     else:

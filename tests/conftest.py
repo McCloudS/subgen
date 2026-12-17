@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 os.environ.setdefault("TRANSCRIBE_BACKEND", "faster-whisper")
 os.environ.setdefault("QUEUE_FILE", "")  # tests that want persistence pass their own path
 os.environ.setdefault("PROBE_CACHE_PATH", "none")  # the default would create a db under ./models
+os.environ.setdefault("WHISPER_CPP_SERVER", "False")  # never start a real whisper-server unless a test opts in
 
 # ---------------------------------------------------------------------------
 # Mock heavy dependencies that are not installed in CI
