@@ -2,6 +2,7 @@
 import asyncio
 import errno
 import importlib
+import json
 import logging
 import os
 import re
@@ -926,3 +927,98 @@ def test_event_watched_roots_share_the_inotify_limit(watcher, monkeypatch, tmp_p
     assert f"Watching for new files in {roots[0]} (events, ext4)" in caplog.messages
     assert f"Watching for new files in {roots[1]} (polling, too many folders for the inotify watch limit)" \
         in caplog.messages
+
+
+def test_roots_that_cannot_be_watched_do_not_stop_later_roots(watcher, monkeypatch, tmp_path, caplog):
+    from watchdog.observers.api import BaseObserver
+
+    monkeypatch.setenv("WATCH_MODE", "auto")
+    _set_watch_mounts(monkeypatch, tmp_path, [(tmp_path, "ext4")])
+    limit_file = tmp_path / "max_user_watches"
+    limit_file.write_text("1000\n")
+    monkeypatch.setattr(subgen, "_INOTIFY_LIMIT_FILE", limit_file)
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    deep, gone, other = tmp_path / "deep", tmp_path / "gone", tmp_path / "other"
+    (gone / "season").mkdir(parents=True)
+    other.mkdir()
+    # Too many folders for inotify, so it is polled, and too deep for watchdog's recursive
+    # polling snapshot (RecursionError, a RuntimeError).
+    deep.mkdir()
+    node = deep
+    for _ in range(1020):  # os.makedirs would recurse this deep itself
+        node = node / "d"
+        node.mkdir()
+    # `gone` is deleted after it was classified and before watchdog schedules it, so both the
+    # events setup and the polling fallback hit a real missing directory.
+    real_schedule = BaseObserver.schedule
+
+    def schedule(self, handler, path, *args, **kwargs):
+        if path == str(gone):
+            shutil.rmtree(gone, ignore_errors=True)
+        return real_schedule(self, handler, path, *args, **kwargs)
+
+    monkeypatch.setattr(BaseObserver, "schedule", schedule)
+
+    try:
+        subgen._watch_folders((str(deep), str(gone), str(other)))
+        assert f"Cannot watch {deep}" in caplog.text
+        assert f"Cannot watch {gone}" in caplog.text
+        assert subgen._watched_roots == {str(other)}
+        assert subgen._inotify_folders == 1  # only `other`; the failed root's folders are not counted
+
+        media = other / "episode.mkv"
+        media.write_bytes(b"media")
+        _wait_for(lambda: admitted, timeout=3)
+        assert admitted == [str(media)]
+    finally:
+        subgen.stop_watching()
+        # shutil.rmtree would recurse as deeply as the tree
+        while node != deep:
+            node.rmdir()
+            node = node.parent
+
+
+def test_directory_moved_into_a_watched_root_reports_files_created_in_it_later(
+    watcher, monkeypatch, tmp_path
+):
+    # watchdog before 7.1.0 adds no inotify watch for a directory moved in from outside the tree.
+    if sys.platform != "linux":
+        pytest.skip("inotify is Linux only")
+    monkeypatch.setenv("WATCH_MODE", "events")
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    root, outside = tmp_path / "library", tmp_path / "outside"
+    root.mkdir()
+    (outside / "show").mkdir(parents=True)
+    (outside / "show" / "s01e01.mkv").write_bytes(b"media")
+
+    subgen._watch_folders((str(root),))
+    if type(subgen._event_observer).__module__ != "watchdog.observers.inotify":
+        pytest.skip("inotify observer unavailable")
+    shutil.move(str(outside / "show"), str(root / "show"))
+    moved_in = root / "show" / "s01e01.mkv"
+    _wait_for(lambda: str(moved_in) in admitted, timeout=5)
+
+    later = root / "show" / "s01e02.mkv"
+    later.write_bytes(b"media")
+    _wait_for(lambda: str(later) in admitted, timeout=5)
+
+
+def test_saved_jobs_survive_a_job_admitted_before_restore(watcher, monkeypatch, tmp_path):
+    saved_media = tmp_path / "saved.mkv"
+    saved_media.write_bytes(b"media")
+    queue_file = tmp_path / "queue.json"
+    queue_file.write_text(json.dumps([{"path": str(saved_media), "type": "transcribe"}]))
+    queue = subgen.DeduplicatedQueue(persist_path=str(queue_file))
+    monkeypatch.setattr(subgen, "task_queue", queue)
+    restored = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args, **kw: restored.append(path) or True)
+
+    # The watcher (or an HTTP request) admits a file before restore_queue() runs; the queue
+    # persists after every put, which used to overwrite the previous run's jobs.
+    queue.put({"path": str(tmp_path / "new.mkv"), "type": "transcribe"})
+    assert str(saved_media) in [rec["path"] for rec in json.loads(queue_file.read_text())]
+
+    assert subgen.restore_queue() == 1
+    assert restored == [str(saved_media)]
