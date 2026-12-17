@@ -305,3 +305,201 @@ class TestRealWhisperCli:
         result = subgen._transcribe_whispercpp(real, "transcribe", "", "jfk.wav")
         assert result.language == "en"
         assert result.segments and "country" in " ".join(s["text"] for s in result.segments).lower()
+
+
+# ── WHISPER_CPP_SERVER ───────────────────────────────────────────────────────
+
+# A stand-in for whisper-server: /health, and /inference answering with verbose_json (or the detected
+# language). It appends each request's form fields to $FAKE_SERVER_LOG and exits early if asked to.
+_FAKE_SERVER = r'''
+import json, os, sys, time
+from email.parser import BytesParser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+args = sys.argv[1:]
+if os.environ.get("FAKE_SERVER_FAIL"):
+    print("whisper_init_from_file_with_params_no_state: failed to load model", flush=True)
+    sys.exit(1)
+port = int(args[args.index("--port") + 1])
+log = os.environ["FAKE_SERVER_LOG"]
+with open(log + ".args", "a") as f:
+    f.write(json.dumps(args) + "\n")
+REPLY = {"task": "transcribe", "language": "english", "duration": 3.0, "text": " Ask not.",
+         "segments": [{"id": 0, "text": " Ask not what your country", "start": 0.0, "end": 2.5,
+                       "words": [{"word": " Ask", "start": 0.32, "end": 0.6, "probability": 0.9},
+                                 {"word": " not", "start": 0.6, "end": 0.9, "probability": 0.95},
+                                 {"word": " what", "start": 0.9, "end": 1.2, "probability": 0.9},
+                                 {"word": " your", "start": 1.2, "end": 1.5, "probability": 0.9},
+                                 {"word": " count", "start": 1.5, "end": 2.0, "probability": 0.9},
+                                 {"word": "ry", "start": 2.0, "end": 2.5, "probability": 0.9}]}]}
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{"status":"ok"}')
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        msg = BytesParser().parsebytes(b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + body)
+        fields = {}
+        for part in msg.get_payload():
+            name, data = part.get_param("name", header="content-disposition"), part.get_payload(decode=True)
+            fields[name] = len(data) if name == "file" else data.decode()
+        fields["file_bytes"] = fields.pop("file")
+        with open(log, "a") as f:
+            f.write(json.dumps(fields) + "\n")
+        if os.environ.get("FAKE_SERVER_SLOW"):
+            time.sleep(float(os.environ["FAKE_SERVER_SLOW"]))
+        body = {"text": "", "language": "english"} if fields.get("detect_language") == "true" else REPLY
+        data = json.dumps(body).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+print("whisper_backend_init_gpu: no GPU found", flush=True)
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+'''
+
+
+def _wav(seconds=3.0):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x10\x20" * int(16000 * seconds))  # not silence, so no cue is dropped as silent
+    return buf.getvalue()
+
+
+@pytest.fixture
+def fake_server(wcp, monkeypatch):
+    import sys
+    script = wcp / "whisper-server"
+    script.write_text(f"#!{sys.executable}\n{_FAKE_SERVER}")
+    script.chmod(0o755)
+    log = wcp / "requests.log"
+    monkeypatch.setenv("FAKE_SERVER_LOG", str(log))
+    monkeypatch.setattr(subgen, "whisper_server_path", str(script))
+    monkeypatch.setattr(subgen, "whisper_cpp_server", True)
+    monkeypatch.setattr(subgen, "concurrent_transcriptions", 1)
+    monkeypatch.setattr(subgen, "speech_check", False)
+    monkeypatch.setattr(subgen, "_wcp_server_failed_at", 0.0)
+    monkeypatch.setattr(subgen, "_wcp_servers_idle", [])
+    monkeypatch.setattr(subgen, "_wcp_servers_count", 0)
+    cli = _fake_run_writing({"result": {"language": "de"}, "transcription": [
+        {"text": " Hallo", "offsets": {"from": 0, "to": 900},
+         "tokens": [{"text": " Hallo", "offsets": {"from": 0, "to": 900}, "p": 0.9}]}]})
+    monkeypatch.setattr(subgen.subprocess, "run", cli)
+
+    def requests_seen():
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def starts():
+        path = str(log) + ".args"
+        return [json.loads(line) for line in open(path)] if os.path.exists(path) else []
+
+    yield type("Fake", (), {"requests": staticmethod(requests_seen), "starts": staticmethod(starts), "cli": cli})
+    subgen.stop_whisper_servers()
+
+
+class TestWhisperServer:
+    def test_converts_verbose_json_to_cli_shape(self):
+        data = {"language": "english", "segments": [
+            {"text": " Hi there", "start": 1.0, "end": 2.37,
+             "words": [{"word": " Hi", "start": 1.0, "end": 1.2, "probability": 0.5},
+                       {"word": " there", "start": 1.2, "end": 2.37, "probability": 0.75}]}]}
+        out = subgen._whisper_server_to_cli_json(data)
+        assert out["result"]["language"] == "en"
+        seg = out["transcription"][0]
+        assert seg["offsets"] == {"from": 1000, "to": 2370}
+        assert seg["tokens"][1] == {"text": " there", "p": 0.75, "offsets": {"from": 1200, "to": 2370}}
+
+    @pytest.mark.parametrize("name,code", [("english", "en"), ("slovenian", "sl"), ("myanmar", "my"),
+                                           ("cantonese", "yue"), ("", "")])
+    def test_language_names(self, name, code):
+        assert subgen._whisper_server_language(name) == code
+
+    def test_transcribes_with_server_and_reuses_it(self, fake_server):
+        first = subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        second = subgen._transcribe_whispercpp(_wav(), "translate", "fr", "b.wav")
+        assert first.language == "en"
+        assert " ".join(s["text"] for s in first.segments) == "Ask not what your country"
+        assert len(fake_server.starts()) == 1          # one process, model loaded once
+        assert fake_server.cli.calls == []             # whisper-cli never ran
+        reqs = fake_server.requests()
+        assert reqs[0]["language"] == "auto" and "translate" not in reqs[0]
+        assert reqs[1]["language"] == "fr" and reqs[1]["translate"] == "true"
+        for key, value in {"response_format": "verbose_json", "beam_size": "5", "best_of": "5",
+                           "max_context": "0", "max_len": "1000000"}.items():
+            assert reqs[0][key] == value
+        assert reqs[0]["file_bytes"] == len(_wav())
+        args = fake_server.starts()[0]
+        assert args[args.index("--host") + 1] == "127.0.0.1" and args[args.index("-mc") + 1] == "0"
+
+    def test_detects_language_with_server(self, fake_server):
+        assert subgen.detect_language_whispercpp(_wav()) == "en"
+        assert fake_server.requests()[0]["detect_language"] == "true"
+        assert fake_server.cli.calls == []
+
+    def test_server_that_fails_to_start_falls_back_to_cli(self, fake_server, monkeypatch, caplog):
+        monkeypatch.setenv("FAKE_SERVER_FAIL", "1")
+        result = subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        assert result.language == "de" and len(fake_server.cli.calls) == 1
+        assert "did not start" in caplog.text
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "b.wav")  # no second start attempt for a while
+        assert len(fake_server.cli.calls) == 2 and subgen._wcp_servers_count == 0
+
+    def test_busy_server_falls_back_to_cli(self, fake_server):
+        held = subgen._checkout_whisper_server(subgen._ensure_whispercpp_model())
+        try:
+            result = subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        finally:
+            subgen._return_whisper_server(held)
+        assert result.language == "de" and len(fake_server.cli.calls) == 1
+        assert len(fake_server.starts()) == 1
+
+    def test_timeout_stops_server_and_uses_cli(self, fake_server, monkeypatch):
+        monkeypatch.setenv("FAKE_SERVER_SLOW", "5")
+        monkeypatch.setattr(subgen, "asr_timeout", 1)
+        real_inference = subgen._WhisperServer.inference
+        monkeypatch.setattr(subgen._WhisperServer, "inference",
+                            lambda self, wav, fields, timeout: real_inference(self, wav, fields, 1))
+        result = subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        assert result.language == "de" and len(fake_server.cli.calls) == 1
+        assert subgen._wcp_servers_count == 0 and subgen._wcp_servers_idle == []
+
+    def test_idle_cleanup_stops_server(self, fake_server):
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        server = subgen._wcp_servers_idle[0]
+        proc = server.proc
+        assert subgen.stop_whisper_servers() == 1
+        assert proc.poll() is not None and subgen._wcp_servers_count == 0
+
+    def test_off_by_default_uses_cli(self, fake_server, monkeypatch):
+        monkeypatch.setattr(subgen, "whisper_cpp_server", False)
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        assert fake_server.starts() == [] and len(fake_server.cli.calls) == 1
+
+
+@pytest.mark.skipif(not (os.getenv("WHISPER_CPP_TEST_CLI") and os.getenv("WHISPER_CPP_TEST_SERVER")
+                         and os.getenv("WHISPER_CPP_TEST_MODEL") and os.getenv("WHISPER_CPP_TEST_AUDIO")),
+                    reason="set WHISPER_CPP_TEST_CLI, WHISPER_CPP_TEST_SERVER, WHISPER_CPP_TEST_MODEL and "
+                           "WHISPER_CPP_TEST_AUDIO to compare a real whisper-server with whisper-cli")
+class TestRealWhisperServer:
+    def test_server_matches_cli(self, monkeypatch):
+        monkeypatch.setattr(subgen, "whisper_cli_path", os.environ["WHISPER_CPP_TEST_CLI"])
+        monkeypatch.setattr(subgen, "whisper_server_path", os.environ["WHISPER_CPP_TEST_SERVER"])
+        monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: os.environ["WHISPER_CPP_TEST_MODEL"])
+        monkeypatch.setattr(subgen, "whisper_cpp_device", "")
+        monkeypatch.setattr(subgen, "vad_filter", False)
+        monkeypatch.setattr(subgen, "_wcp_server_failed_at", 0.0)
+        monkeypatch.setattr(subgen, "_wcp_servers_idle", [])
+        monkeypatch.setattr(subgen, "_wcp_servers_count", 0)
+        with open(os.environ["WHISPER_CPP_TEST_AUDIO"], "rb") as f:
+            audio = f.read()
+        monkeypatch.setattr(subgen, "whisper_cpp_server", False)
+        cli = subgen._transcribe_whispercpp(audio, "transcribe", "", "cli")
+        monkeypatch.setattr(subgen, "whisper_cpp_server", True)
+        try:
+            server = subgen._transcribe_whispercpp(audio, "transcribe", "", "server")
+            assert subgen._wcp_servers_count == 1
+            assert subgen.detect_language_whispercpp(audio) == "en"
+        finally:
+            subgen.stop_whisper_servers()
+        assert server.language == cli.language == "en"
+        assert server.segments == cli.segments
