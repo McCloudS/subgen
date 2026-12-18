@@ -2414,16 +2414,23 @@ def _whisper_server_to_cli_json(data: dict) -> dict:
     for seg in data.get('segments') or []:
         tokens = []
         for w in seg.get('words') or []:
-            tok = {'text': w.get('word', ''), 'p': w.get('probability', 0.0)}
-            if 'start' in w and 'end' in w:
-                tok['offsets'] = {'from': int(round(w['start'] * 1000)), 'to': int(round(w['end'] * 1000))}
+            prob = w.get('probability')
+            tok = {'text': w.get('word') or '', 'p': 0.0 if prob is None else prob}
+            w_start, w_end = w.get('start'), w.get('end')
+            if w_start is not None and w_end is not None:
+                tok['offsets'] = {'from': int(round(w_start * 1000)), 'to': int(round(w_end * 1000))}
             tokens.append(tok)
+        seg_start = seg.get('start')
+        seg_end = seg.get('end')
         transcription.append({
-            'text': seg.get('text', ''),
-            'offsets': {'from': int(round(seg.get('start', 0.0) * 1000)), 'to': int(round(seg.get('end', 0.0) * 1000))},
+            'text': seg.get('text') or '',
+            'offsets': {
+                'from': int(round((0.0 if seg_start is None else seg_start) * 1000)),
+                'to': int(round((0.0 if seg_end is None else seg_end) * 1000)),
+            },
             'tokens': tokens,
         })
-    return {'result': {'language': _whisper_server_language(data.get('language', ''))},
+    return {'result': {'language': _whisper_server_language(data.get('language') or '')},
             'transcription': transcription}
 
 
@@ -2667,10 +2674,12 @@ def detect_language_whispercpp(wav_bytes: bytes) -> str:
         try:
             data = _whisper_server_request(wav_bytes, {'detect_language': 'true', 'response_format': 'json'}, 600)
             if data is not None:
-                language = _whisper_server_language(data.get('language', ''))
+                language = _whisper_server_language(data.get('language') or '')
+                if not language:
+                    logging.warning("whisper-server did not report a language; detecting the language with whisper-cli instead")
         except RuntimeError as e:
             logging.warning(f"{e}; detecting the language with whisper-cli instead")
-        if language is None:
+        if not language:
             cmd = _whispercpp_base_cmd(model_path, audio_path, output_prefix) + ['-dl', '-oj']
             _run_whispercpp(cmd, timeout=600)
             with open(output_prefix + '.json', encoding='utf-8') as f:

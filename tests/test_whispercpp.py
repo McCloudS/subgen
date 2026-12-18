@@ -415,6 +415,43 @@ class TestWhisperServer:
     def test_language_names(self, name, code):
         assert subgen._whisper_server_language(name) == code
 
+    def test_converts_verbose_json_handles_none_fields(self):
+        data = {
+            "language": None,
+            "segments": [
+                {
+                    "text": None,
+                    "start": None,
+                    "end": 1.5,
+                    "words": [
+                        {"word": None, "start": None, "end": 0.5, "probability": None},
+                        {"word": "ok", "start": 0.5, "end": 1.5, "probability": 0.8},
+                    ],
+                }
+            ],
+        }
+        out = subgen._whisper_server_to_cli_json(data)
+        assert out["result"]["language"] == ""
+        seg = out["transcription"][0]
+        assert seg["text"] == ""
+        assert seg["offsets"] == {"from": 0, "to": 1500}
+        assert seg["tokens"][0] == {"text": "", "p": 0.0}
+        assert seg["tokens"][1] == {"text": "ok", "p": 0.8, "offsets": {"from": 500, "to": 1500}}
+
+    def test_detect_language_empty_server_reply_falls_back_to_cli(self, wcp, monkeypatch):
+        monkeypatch.setattr(subgen, "_whisper_server_request", lambda wav, fields, timeout: {"text": "", "language": ""})
+        cli = _fake_run_writing({"result": {"language": "fr"}, "transcription": []})
+        monkeypatch.setattr(subgen.subprocess, "run", cli)
+        assert subgen.detect_language_whispercpp(_wav()) == "fr"
+        assert len(cli.calls) == 1
+
+    def test_detect_language_valid_server_reply_skips_cli(self, wcp, monkeypatch):
+        monkeypatch.setattr(subgen, "_whisper_server_request", lambda wav, fields, timeout: {"language": "spanish"})
+        cli = _fake_run_writing({"result": {"language": "de"}, "transcription": []})
+        monkeypatch.setattr(subgen.subprocess, "run", cli)
+        assert subgen.detect_language_whispercpp(_wav()) == "es"
+        assert cli.calls == []
+
     def test_transcribes_with_server_and_reuses_it(self, fake_server):
         first = subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
         second = subgen._transcribe_whispercpp(_wav(), "translate", "fr", "b.wav")
