@@ -1,4 +1,4 @@
-subgen_version = '2026.12.9'
+subgen_version = '2026.12.14'
 
 """
 ENVIRONMENT VARIABLES DOCUMENTATION
@@ -180,6 +180,11 @@ speech_check = convert_to_bool(os.getenv('SPEECH_CHECK', True))
 whisper_cpp_model = os.getenv('WHISPER_CPP_MODEL', '')
 whisper_cpp_repo = os.getenv('WHISPER_CPP_REPO', '')
 whisper_cli_path = os.getenv('WHISPER_CLI_PATH', 'whisper-cli')
+# Keep the whisper.cpp model loaded in a long-running whisper-server instead of starting whisper-cli
+# (and loading the model) for every job. CLEAR_VRAM_ON_COMPLETE then decides whether it stops when idle.
+# On by default; installs without a whisper-server binary use whisper-cli as before.
+whisper_cpp_server = convert_to_bool(os.getenv('WHISPER_CPP_SERVER', True))
+whisper_server_path = os.getenv('WHISPER_SERVER_PATH', '')
 # whisper.cpp GPU selection: '' = first GPU (automatic), a number = that GPU (-dev N), 'cpu' = no GPU (-ng).
 # Deliberately separate from TRANSCRIBE_DEVICE, which defaults to 'cpu' for faster-whisper and is set to
 # 'cpu' in many existing compose files; honouring it here would silently disable the GPU.
@@ -306,10 +311,12 @@ def _startup_jobs():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     threading.Thread(target=_startup_jobs, daemon=True).start()
+    threading.Thread(target=preload_whisper_server, daemon=True, name='whisper-server-preload').start()
     try:
         yield
     finally:
         stop_watching()
+        stop_whisper_servers()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -1702,13 +1709,15 @@ def get_audio_start_time(video_path: str) -> float:
             return 0.0
         
         data = json.loads(result.stdout)
-        streams = data.get('streams', [])
-        if streams:
-            start_time = float(streams[0].get('start_time', 0))
-            if start_time > 0.1:  # only apply for significant offsets
-                logging.info(f"Detected audio start_time offset: {start_time:.3f}s for {os.path.basename(video_path)}")
-                return start_time
-    except (subprocess.TimeoutExpired, json.JSONDecodeError, ValueError, OSError) as e:
+        streams = data.get('streams')
+        if isinstance(streams, list) and streams and isinstance(streams[0], dict):
+            raw_start = streams[0].get('start_time', 0)
+            if not isinstance(raw_start, bool) and raw_start is not None:
+                start_time = float(raw_start)
+                if math.isfinite(start_time) and start_time > 0.1:  # only apply for significant offsets
+                    logging.info(f"Detected audio start_time offset: {start_time:.3f}s for {os.path.basename(video_path)}")
+                    return start_time
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, ValueError, TypeError, OSError) as e:
         logging.debug(f"Could not detect audio start_time for {video_path}: {e}")
     
     return 0.0
@@ -1723,11 +1732,16 @@ def apply_timestamp_offset(result: TranscriptionResult, offset: float) -> None:
     prepended by Bazarr). Whisper ignores that silence, so its timestamps
     are 'offset' seconds early relative to the container.
     """
-    if offset <= 0:
+    if isinstance(offset, bool) or not isinstance(offset, (int, float)) or not math.isfinite(offset) or offset <= 0:
         return
     for seg in result.segments:
-        seg["start"] += offset
-        seg["end"]   += offset
+        if not isinstance(seg, dict):
+            continue
+        start, end = seg.get("start"), seg.get("end")
+        if isinstance(start, (int, float)) and not isinstance(start, bool) and math.isfinite(start):
+            seg["start"] = start + offset
+        if isinstance(end, (int, float)) and not isinstance(end, bool) and math.isfinite(end):
+            seg["end"] = end + offset
     logging.info(f"Applied +{offset:.3f}s timestamp offset to {len(result.segments)} segments")
 
 
@@ -2348,6 +2362,252 @@ def _handle_damaged_model(path: str) -> None:
                   f"(WHISPER_CPP_MODEL points at it) and restart subgen.")
 
 
+# ── whisper-server (WHISPER_CPP_SERVER) ─────────────────────────────────────
+# whisper-server is whisper.cpp's own HTTP server. It loads the model once and keeps it in (V)RAM, so
+# a job skips the model load and GPU start-up that whisper-cli repeats for every job. Each server
+# handles one request at a time; up to CONCURRENT_TRANSCRIPTIONS are started, and a job that finds
+# them all busy (or a server that can't start) uses whisper-cli as before.
+
+# Request fields that make whisper-server decode exactly like subgen's whisper-cli command: beam search
+# 5/5 (the server defaults to greedy), no previous-text context (-mc 0), and no 60-character segment
+# wrapping (the server forces it when max_len is 0 and token timestamps are on).
+_WCP_SERVER_FIELDS = {
+    'response_format': 'verbose_json', 'beam_size': '5', 'best_of': '5', 'max_context': '0',
+    'max_len': '1000000', 'no_language_probabilities': 'true', 'temperature': '0.0',
+    'temperature_inc': '0.2',
+}
+_WCP_SERVER_START_SECONDS = 300  # a large model on a slow disk, or Vulkan compiling its shaders
+_WCP_SERVER_RETRY_SECONDS = 300  # after a server fails to start, use whisper-cli for this long
+# whisper-server reports the language by its English name; a few differ from LanguageCode's names.
+_WCP_LANGUAGE_NAMES = {'slovenian': 'sl', 'myanmar': 'my'}
+
+
+def _whisper_server_binary() -> str:
+    """Path to whisper-server, or '' when there is none (a standalone install with only whisper-cli)."""
+    if whisper_server_path:
+        return shutil.which(whisper_server_path) or (whisper_server_path if os.path.isfile(whisper_server_path) else '')
+    cli = shutil.which(whisper_cli_path)
+    if cli:
+        beside = os.path.join(os.path.dirname(os.path.realpath(cli)), 'whisper-server')
+        if os.path.isfile(beside):
+            return beside
+    return shutil.which('whisper-server') or ''
+
+
+def _whisper_server_language(name: str) -> str:
+    """ISO 639-1 code for whisper-server's language name ('english' -> 'en')."""
+    name = (name or '').strip().lower()
+    if not name:
+        return ''
+    if name in _WCP_LANGUAGE_NAMES:
+        return _WCP_LANGUAGE_NAMES[name]
+    lang = LanguageCode.from_name(name)
+    if lang is LanguageCode.NONE:
+        lang = LanguageCode.from_string(name)  # a code, in case a later version returns one
+    return lang.to_iso_639_1() if lang is not LanguageCode.NONE else name
+
+
+def _whisper_server_to_cli_json(data: dict) -> dict:
+    """whisper-server's verbose_json in the shape of whisper-cli's -ojf output, which the rest of the
+    whisper.cpp path reads. Times go from seconds to milliseconds; 'words' are whisper.cpp's tokens."""
+    transcription = []
+    for seg in data.get('segments') or []:
+        tokens = []
+        for w in seg.get('words') or []:
+            prob = w.get('probability')
+            tok = {'text': w.get('word') or '', 'p': 0.0 if prob is None else prob}
+            w_start, w_end = w.get('start'), w.get('end')
+            if w_start is not None and w_end is not None:
+                tok['offsets'] = {'from': int(round(w_start * 1000)), 'to': int(round(w_end * 1000))}
+            tokens.append(tok)
+        seg_start = seg.get('start')
+        seg_end = seg.get('end')
+        transcription.append({
+            'text': seg.get('text') or '',
+            'offsets': {
+                'from': int(round((0.0 if seg_start is None else seg_start) * 1000)),
+                'to': int(round((0.0 if seg_end is None else seg_end) * 1000)),
+            },
+            'tokens': tokens,
+        })
+    return {'result': {'language': _whisper_server_language(data.get('language') or '')},
+            'transcription': transcription}
+
+
+class _WhisperServer:
+    """One whisper-server process with one model loaded, bound to localhost on a free port."""
+
+    def __init__(self, model_path: str):
+        self.model_path = model_path
+        self.proc = None
+        self.url = ''
+        self.output = deque(maxlen=200)
+
+    def _read_output(self):
+        for line in self.proc.stdout:
+            line = line.rstrip()
+            self.output.append(line)
+            logging.debug(f"whisper-server: {line}")
+
+    def start(self):
+        import socket
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        cmd = [_whisper_server_binary(), '-m', self.model_path, '--host', '127.0.0.1', '--port', str(port),
+               '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_device_args()
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     errors='replace', start_new_session=True)
+        threading.Thread(target=self._read_output, daemon=True, name='whisper-server-log').start()
+        self.url = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + _WCP_SERVER_START_SECONDS
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                break
+            try:
+                if requests.get(self.url + '/health', timeout=2).ok:
+                    _log_whispercpp_device('\n'.join(self.output))
+                    logging.info(f"whisper-server started with {os.path.basename(self.model_path)} (model stays loaded)")
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(0.25)
+        self.stop()
+        tail = '\n'.join(list(self.output)[-20:])
+        if _DAMAGED_MODEL.search(tail):
+            _handle_damaged_model(self.model_path)
+        raise RuntimeError(f"whisper-server did not start: {tail[-500:]}")
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self):
+        if self.proc is None:
+            return
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc = None
+
+    def inference(self, wav_bytes: bytes, fields: dict, timeout: int) -> dict:
+        try:
+            resp = requests.post(self.url + '/inference', files={'file': ('audio.wav', wav_bytes)},
+                                 data=fields, timeout=(10, timeout))
+        except requests.Timeout:
+            self.stop()  # still busy with this job, and it can only run one at a time
+            raise RuntimeError(f"whisper-server took longer than {timeout}s")
+        except requests.RequestException as e:
+            died = not self.alive()
+            self.stop()
+            tail = '\n'.join(list(self.output)[-10:])
+            raise RuntimeError(f"whisper-server request failed{' (it exited)' if died else ''}: {e} {tail[-300:]}")
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if not resp.ok or 'error' in data:
+            raise RuntimeError(f"whisper-server returned {resp.status_code}: {str(data.get('error') or resp.text)[:300]}")
+        return data
+
+
+_wcp_servers_idle = []          # started servers not handling a job
+_wcp_servers_count = 0          # started servers, busy or idle
+_wcp_servers_lock = Lock()
+_wcp_server_failed_at = None  # monotonic time of the last failed start; None if none failed
+
+
+def _checkout_whisper_server(model_path: str):
+    """An idle whisper-server for model_path, starting one if fewer than CONCURRENT_TRANSCRIPTIONS run.
+    None when they are all busy or one just failed to start: the caller uses whisper-cli instead."""
+    global _wcp_servers_count, _wcp_server_failed_at
+    with _wcp_servers_lock:
+        while _wcp_servers_idle:
+            server = _wcp_servers_idle.pop()
+            if server.alive() and server.model_path == model_path:
+                return server
+            server.stop()
+            _wcp_servers_count -= 1
+        if (_wcp_servers_count >= max(1, concurrent_transcriptions)
+                or (_wcp_server_failed_at is not None
+                    and time.monotonic() - _wcp_server_failed_at < _WCP_SERVER_RETRY_SECONDS)):
+            return None
+        _wcp_servers_count += 1
+    server = _WhisperServer(model_path)
+    try:
+        server.start()
+        return server
+    except Exception as e:
+        with _wcp_servers_lock:
+            _wcp_servers_count -= 1
+            _wcp_server_failed_at = time.monotonic()
+        logging.warning(f"{e}. Using whisper-cli for the next {_WCP_SERVER_RETRY_SECONDS // 60} minutes.")
+        return None
+
+
+def _return_whisper_server(server) -> None:
+    global _wcp_servers_count
+    with _wcp_servers_lock:
+        if server.alive():
+            _wcp_servers_idle.append(server)
+            return
+        _wcp_servers_count -= 1
+    server.stop()
+
+
+def stop_whisper_servers() -> int:
+    """Stop the idle whisper-servers (busy ones finish their job first). Returns how many stopped."""
+    global _wcp_servers_count
+    with _wcp_servers_lock:
+        servers = list(_wcp_servers_idle)
+        _wcp_servers_idle.clear()
+        _wcp_servers_count -= len(servers)
+    for server in servers:
+        server.stop()
+    return len(servers)
+
+
+_wcp_server_missing_logged = False
+
+
+def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int):
+    """Run one request on a whisper-server; None if no server is available (use whisper-cli)."""
+    global _wcp_server_missing_logged
+    if not whisper_cpp_server:
+        return None
+    if not _whisper_server_binary():
+        if not _wcp_server_missing_logged:
+            _wcp_server_missing_logged = True
+            logging.info("whisper-server not found (WHISPER_SERVER_PATH); using whisper-cli, which loads the model for every job")
+        return None
+    model_path = _ensure_whispercpp_model()
+    server = _checkout_whisper_server(model_path)
+    if server is None:
+        return None
+    try:
+        return server.inference(wav_bytes, dict(fields), timeout)
+    finally:
+        _return_whisper_server(server)
+
+
+def preload_whisper_server() -> None:
+    """With WHISPER_CPP_SERVER on and CLEAR_VRAM_ON_COMPLETE off, load the model at startup so even the
+    first job doesn't wait for it."""
+    if not (whisper_cpp_server and transcribe_backend == 'whispercpp' and not clear_vram_on_complete
+            and _whisper_server_binary()):
+        return
+    try:
+        server = _checkout_whisper_server(_ensure_whispercpp_model())
+    except Exception as e:
+        logging.warning(f"Could not preload whisper-server: {e}")
+        return
+    if server is not None:
+        _return_whisper_server(server)
+
+
 def pcm16_to_wav_bytes(pcm: bytes, sample_rate: int = 16000) -> bytes:
     """Wrap raw mono s16le PCM in a WAV header so whisper-cli can read it."""
     buf = io.BytesIO()
@@ -2410,10 +2670,20 @@ def detect_language_whispercpp(wav_bytes: bytes) -> str:
         output_prefix = os.path.join(tmp_dir, 'out')
         with open(audio_path, 'wb') as f:
             f.write(wav_bytes)
-        cmd = _whispercpp_base_cmd(model_path, audio_path, output_prefix) + ['-dl', '-oj']
-        _run_whispercpp(cmd, timeout=600)
-        with open(output_prefix + '.json', encoding='utf-8') as f:
-            language = json.load(f).get('result', {}).get('language', '')
+        language = None
+        try:
+            data = _whisper_server_request(wav_bytes, {'detect_language': 'true', 'response_format': 'json'}, 600)
+            if data is not None:
+                language = _whisper_server_language(data.get('language') or '')
+                if not language:
+                    logging.warning("whisper-server did not report a language; detecting the language with whisper-cli instead")
+        except RuntimeError as e:
+            logging.warning(f"{e}; detecting the language with whisper-cli instead")
+        if not language:
+            cmd = _whispercpp_base_cmd(model_path, audio_path, output_prefix) + ['-dl', '-oj']
+            _run_whispercpp(cmd, timeout=600)
+            with open(output_prefix + '.json', encoding='utf-8') as f:
+                language = json.load(f).get('result', {}).get('language', '')
         if not language:
             raise RuntimeError("whisper-cli did not report a language")
         return language
@@ -2495,12 +2765,27 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
         if task == 'translate':
             cmd += ['--translate']
 
-        logging.info(f"whisper.cpp: transcribing {display_name}")
         # Never shorter than the previous fixed 3600s; ASR_TIMEOUT=900 for fast Bazarr failures must not kill long files
-        _run_whispercpp(cmd, timeout=max(asr_timeout, 3600))
-
-        with open(json_path, encoding='utf-8') as f:
-            data = json.load(f)
+        timeout = max(asr_timeout, 3600)
+        data = None
+        if whisper_cpp_server:
+            fields = dict(_WCP_SERVER_FIELDS, language=language or 'auto')
+            if task == 'translate':
+                fields['translate'] = 'true'
+            try:
+                server_json = _whisper_server_request(audio_bytes, fields, timeout)
+                if server_json is not None:
+                    logging.info(f"whisper.cpp: transcribed {display_name} with whisper-server")
+                    data = _whisper_server_to_cli_json(server_json)
+                    if language and not data['result']['language']:
+                        data['result']['language'] = language
+            except RuntimeError as e:
+                logging.warning(f"{e}; transcribing {display_name} with whisper-cli instead")
+        if data is None:
+            logging.info(f"whisper.cpp: transcribing {display_name}")
+            _run_whispercpp(cmd, timeout=timeout)
+            with open(json_path, encoding='utf-8') as f:
+                data = json.load(f)
 
         detected_language = data.get('result', {}).get('language', language or '')
         transcription = data.get('transcription', [])
@@ -2737,6 +3022,8 @@ def perform_model_cleanup():
                 except Exception as e:
                     logging.error(f"Error unloading model: {e}")
             
+            if transcribe_backend == 'whispercpp' and stop_whisper_servers():
+                logging.info("whisper-server stopped; the model is unloaded until the next job")
             if transcribe_backend != 'whispercpp' and transcribe_device.lower() == 'cuda':
                 try:
                     import torch
@@ -4947,6 +5234,9 @@ if __name__ == "__main__":
         cli = shutil.which(whisper_cli_path) or whisper_cli_path
         reason = "auto: whisper-cli found" if os.getenv('TRANSCRIBE_BACKEND', 'auto').strip().lower() in ('', 'auto') else "TRANSCRIBE_BACKEND"
         logging.info(f"Backend: whisper.cpp ({reason}, {cli}), GPU: {whisper_cpp_device or 'auto'}, Model: {whisper_cpp_model or whisper_model}")
+        if whisper_cpp_server and _whisper_server_binary():
+            keep = "kept loaded" if not clear_vram_on_complete else f"unloaded after {model_cleanup_delay}s idle (CLEAR_VRAM_ON_COMPLETE)"
+            logging.info(f"WHISPER_CPP_SERVER: model loaded once in whisper-server ({_whisper_server_binary()}), {keep}")
     else:
         logging.info(f"Backend: faster-whisper, Transcribe device: {transcribe_device}, Model: {whisper_model}")
     os.environ["KMP_DUPLICATE_LIB_OK"]="TRUE"

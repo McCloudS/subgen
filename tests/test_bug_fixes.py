@@ -414,3 +414,31 @@ class TestTranslateForcesEnglishNaming:
         detected = name_subtitle("/media/movie.mkv", LanguageCode.NORWEGIAN)
         forced = name_subtitle("/media/movie.mkv", LanguageCode.ENGLISH)
         assert detected == forced == "/media/movie.eng.srt"
+
+
+class TestAudioStartOffsetGuards:
+    def test_get_audio_start_time_handles_malformed_ffprobe_output(self, tmp_path, monkeypatch):
+        video = tmp_path / "video.mkv"
+        video.write_bytes(b"fake")
+        for payload in (
+            {"streams": [{"start_time": None}]},
+            {"streams": [{"start_time": "N/A"}]},
+            {"streams": [{"start_time": "nan"}]},
+            {"streams": [{"start_time": "inf"}]},
+            {"streams": ["not-a-dict"]},
+            {"streams": None},
+        ):
+            proc = types.SimpleNamespace(returncode=0, stdout=json.dumps(payload))
+            monkeypatch.setattr(subgen.subprocess, "run", lambda *a, **k: proc)
+            assert subgen.get_audio_start_time(str(video)) == 0.0
+
+    def test_apply_timestamp_offset_guards_nonfinite_bool_and_missing_fields(self):
+        segs = [{"start": 1.0, "end": 2.5, "text": "ok"}, {"start": None, "end": 3.0, "text": "bad"}]
+        res = subgen.TranscriptionResult(segments=[dict(s) for s in segs], language="en")
+        for bad in (None, True, False, float("nan"), float("inf"), float("-inf"), -1.5, 0.0):
+            subgen.apply_timestamp_offset(res, bad)
+            assert res.segments == segs
+
+        subgen.apply_timestamp_offset(res, 1.5)
+        assert res.segments[0]["start"] == 2.5 and res.segments[0]["end"] == 4.0
+        assert res.segments[1]["start"] is None and res.segments[1]["end"] == 4.5
