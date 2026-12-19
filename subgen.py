@@ -4401,7 +4401,7 @@ class NewFileHandler(FileSystemEventHandler):
         if event.is_directory or not (has_video_extension(file_path) or has_audio_extension(file_path)):
             return
         try:
-            size = os.path.getsize(file_path)
+            state = _file_state(file_path)
         except OSError:
             with _settling_lock:
                 _settling.pop(file_path, None)
@@ -4412,10 +4412,10 @@ class NewFileHandler(FileSystemEventHandler):
                 return
             previous = _settling.get(file_path)
             if previous is None:
-                _settling[file_path] = _Settling(now, size, now, 0)
+                _settling[file_path] = _Settling(now, state, now, 0)
             else:
                 _settling[file_path] = _Settling(
-                    now, size, previous.first_seen, previous.changes + (size != previous.size)
+                    now, state, previous.first_seen, previous.changes + (state != previous.state)
                 )
 
     def on_created(self, event):
@@ -4553,10 +4553,18 @@ WATCH_TICK_SECONDS = 1
 
 
 class _Settling(NamedTuple):
-    last_event: float  # monotonic time of the latest event or size change
-    size: int  # size recorded at that point
+    last_event: float  # monotonic time of the latest event or change
+    state: tuple  # _file_state() recorded at that point
     first_seen: float  # monotonic time of the first event for this path
-    changes: int  # how many times the size differed from the previous record
+    changes: int  # how many times the state differed from the previous record
+
+
+def _file_state(file_path):
+    """(size, modification time): what the settle worker watches for changes. A download that is
+    created at its full size and filled in place (qBittorrent and other libtorrent clients, with
+    sparse or preallocated files) never changes size, but every write moves its modification time."""
+    st = os.stat(file_path)
+    return st.st_size, st.st_mtime_ns
 
 
 _settling = {}
@@ -4588,15 +4596,15 @@ def _admit_settled(file_path, record):
             if file_path in _settling:
                 return  # a newer event arrived since it settled; that record settles again
         try:
-            size = os.path.getsize(file_path)
+            state = _file_state(file_path)
         except OSError:
             return  # the file is gone
-        if size != record.size:
+        if state != record.state:
             logging.debug(f"{file_path} changed while waiting to be checked, "
                           f"waiting another {WATCH_SETTLE_SECONDS:g}s")
             with _settling_lock:
                 if not _watcher_stopped and file_path not in _settling:
-                    _settling[file_path] = _Settling(time.monotonic(), size, record.first_seen, record.changes + 1)
+                    _settling[file_path] = _Settling(time.monotonic(), state, record.first_seen, record.changes + 1)
             return
         if _still_being_written(file_path):
             logging.debug(f"{file_path} is still locked by the program writing it, "
@@ -4633,27 +4641,28 @@ def _settle_files(stop_event):
         now = time.monotonic()
         with _settling_lock:
             pending = tuple(_settling.items())
-        for file_path, (last_event, size_at_event, first_seen, changes) in pending:
+        for file_path, (last_event, state_at_event, first_seen, changes) in pending:
             if stop_event.is_set():
                 return
-            # Read every waiting file's size each tick, not only when its window runs out.
+            # Read every waiting file's size and time each tick, not only when its window runs out.
             # Polling can miss a file growing (over Samba, watchdog reported no change for files
-            # that grew after they were first seen), and finding that only at the end of the
-            # window restarts the whole window from then instead of from the change.
+            # that grew after they were first seen), and the folder scanner doesn't report writes
+            # at all. Finding a change only at the end of the window restarts the whole window from
+            # then instead of from the change.
             try:
                 try:
-                    size = os.path.getsize(file_path)
+                    state = _file_state(file_path)
                 except OSError:
-                    size = None
+                    state = None
                 with _settling_lock:
                     current = _settling.get(file_path)
                     if current is None or current[0] != last_event:
                         continue
-                    if size is None:
+                    if state is None:
                         _settling.pop(file_path, None)
                         continue
-                    if size != size_at_event:
-                        _settling[file_path] = _Settling(time.monotonic(), size, first_seen, changes + 1)
+                    if state != state_at_event:
+                        _settling[file_path] = _Settling(time.monotonic(), state, first_seen, changes + 1)
                         continue
                     if now - last_event < WATCH_SETTLE_SECONDS:
                         continue
@@ -4668,7 +4677,7 @@ def _settle_files(stop_event):
                     record = _settling.pop(file_path)
                 logging.debug(
                     f"Settled {file_path} after {time.monotonic() - first_seen:.1f}s "
-                    f"({changes} size change{'' if changes == 1 else 's'}), checking it"
+                    f"({changes} change{'' if changes == 1 else 's'}), checking it"
                 )
                 jobs.put((file_path, record))
             except Exception:

@@ -596,7 +596,7 @@ def test_files_settling_together_are_checked_in_parallel_and_log_the_wait(
     assert all(len(times) == 1 for times in starts.values())
 
     for path in files:
-        pattern = re.escape(f"Settled {path} after ") + r"(\d+\.\d)s \(\d+ size changes?\), checking it"
+        pattern = re.escape(f"Settled {path} after ") + r"(\d+\.\d)s \(\d+ changes?\), checking it"
         matches = [m for m in (re.search(pattern, r.getMessage()) for r in caplog.records) if m]
         assert len(matches) == 1
         assert float(matches[0].group(1)) >= TEST_SETTLE_SECONDS - 0.05
@@ -692,6 +692,38 @@ def test_growth_the_observer_misses_restarts_the_window_from_the_change(
     assert settle - TEST_TICK_SECONDS <= waited < settle + 1.0, (
         f"queued {waited:.2f}s after the file grew; the window should count from the growth"
     )
+
+
+def test_file_created_at_full_size_and_written_in_place_waits_for_the_writes(watcher, monkeypatch, tmp_path):
+    # qBittorrent and other libtorrent clients create a download at its full size (sparse or
+    # preallocated) and fill it in place, so its size never changes. The folder scanner only
+    # reports the new name, so the settle worker has to notice the writes itself.
+    settle = 1.0
+    monkeypatch.setattr(subgen, "WATCH_SETTLE_SECONDS", settle)
+    chunk, chunks = 4096, 12
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue",
+                        lambda path, *args: admitted.append((time.monotonic(), open(path, "rb").read())) or True)
+    subgen._watch_folders((str(tmp_path),))
+    time.sleep(TEST_POLL_SECONDS * 2)
+
+    media = tmp_path / "episode.mkv"
+    with media.open("wb") as f:
+        f.truncate(chunk * chunks)
+    with media.open("r+b") as f:
+        for i in range(chunks):  # 3.6 s of writes, each 0.3 s apart: well over the 1 s window
+            f.seek(i * chunk)
+            f.write(bytes([65 + i]) * chunk)
+            f.flush()
+            time.sleep(0.3)
+            assert admitted == [], f"queued after {i + 1} of {chunks} pieces"
+    written_at = time.monotonic()
+
+    _wait_for(lambda: admitted, timeout=settle + 3)
+    assert admitted[0][0] - written_at >= settle - 0.3 - TEST_TICK_SECONDS
+    assert admitted[0][1] == b"".join(bytes([65 + i]) * chunk for i in range(chunks))
+    time.sleep(settle + TEST_TICK_SECONDS * 2)
+    assert len(admitted) == 1
 
 
 def test_single_probe_worker_still_admits_files(watcher, monkeypatch, tmp_path):
