@@ -4822,7 +4822,7 @@ class _FolderScanner(threading.Thread):
             except OSError:
                 return  # deleted, locked or on a share that is briefly unreachable: try again later
             changed = names != folder.names
-            self._compare(path, folder, identity, names)
+            self._compare(path, folder, identity, names, changed)
         finally:
             with self._lock:
                 if self._folders.get(path) is folder:
@@ -4838,7 +4838,7 @@ class _FolderScanner(threading.Thread):
         except Exception:
             logging.exception(f"Failed to handle a change to {event.src_path}")
 
-    def _compare(self, path, folder, identity, names):
+    def _compare(self, path, folder, identity, names, changed):
         """Report what changed in a folder since its last listing, and scan its new subfolders."""
         with self._lock:
             owner = self._identities.setdefault(identity, path)
@@ -4850,19 +4850,19 @@ class _FolderScanner(threading.Thread):
             self._drop(path)  # now the same folder as one scanned under another path
             return
         old, folder.names = folder.names, names
-        # Drop the folders that went away first, so a renamed one can be added under its new name.
-        for name, entry in old.items():
-            if entry[1] and names.get(name) != entry:
-                self._drop(os.path.join(path, name))
-        for name, (_, is_dir) in old.items():
-            if not is_dir and name not in names:
-                self._report(folder.handler.on_deleted, FileDeletedEvent(os.path.join(path, name)))
-        for name, entry in names.items():
-            child = os.path.join(path, name)
-            if not entry[1]:
-                if old.get(name) != entry:
-                    self._report(folder.handler.on_created, FileCreatedEvent(child))
-            elif child not in self._folders:
+        if changed:
+            # Drop the folders that went away first, so a renamed one can be added under its new name.
+            for name, entry in old.items():
+                if entry[1] and names.get(name) != entry:
+                    self._drop(os.path.join(path, name))
+            for name, (_, is_dir) in old.items():
+                if not is_dir and name not in names:
+                    self._report(folder.handler.on_deleted, FileDeletedEvent(os.path.join(path, name)))
+            for name, entry in names.items():
+                if not entry[1] and old.get(name) != entry:
+                    self._report(folder.handler.on_created, FileCreatedEvent(os.path.join(path, name)))
+        for child in [os.path.join(path, name) for name, (_, is_dir) in names.items() if is_dir]:
+            if child not in self._folders:
                 # New, or not added by an earlier check, e.g. because it couldn't be read. Its own
                 # first check reports every file in it.
                 try:
