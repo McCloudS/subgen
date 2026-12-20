@@ -106,3 +106,43 @@ def test_timeout_does_not_strand_another_request_on_the_same_file_job(queue, mon
     patient.join(5)
     assert results["patient"].status_code == 200 and not _timed_out(results["patient"])
     assert video not in subgen.task_results
+
+
+def test_upload_waiting_on_a_file_job_gets_its_result_when_a_subtitle_appears(queue, monkeypatch, tmp_path):
+    # An upload that joined a queued file job asked for a transcription: a subtitle that appears
+    # while the job waits must not make the worker skip it, or the upload hangs until ASR_TIMEOUT.
+    video = tmp_path / "show.mkv"
+    video.touch()
+    release = threading.Event()
+    generated = []
+
+    def gen(path, *a, **k):
+        generated.append(path)
+        if path == str(video):
+            subgen._publish_result(path, RESULT)
+        else:
+            release.wait(5)
+
+    monkeypatch.setattr(subgen, "asr_timeout", 5)
+    monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+    monkeypatch.setattr(subgen, "gen_subtitles", gen)
+    monkeypatch.setattr(subgen, "get_audio_start_time", lambda path: 0.0)
+
+    def file_job(path):
+        return {"path": path, "type": "transcribe", "transcribe_or_translate": "transcribe",
+                "force_language": subgen.LanguageCode.ENGLISH}
+
+    blockers = [str(tmp_path / f"blocker{i}.mkv") for i in range(subgen.concurrent_transcriptions)]
+    for blocker in blockers:  # occupy every worker so the file job stays queued
+        queue.put(file_job(blocker))
+    _wait_for(lambda: all(b in queue.get_processing_tasks() for b in blockers))
+    queue.put(file_job(str(video)))
+    results = {}
+    upload = _start(results, "upload", video_file=str(video))
+    _wait_for(lambda: _waiters(str(video)) == 1)
+
+    (tmp_path / "show.en.srt").touch()
+    release.set()
+    upload.join(5)
+    assert str(video) in generated
+    assert results["upload"].status_code == 200 and not _timed_out(results["upload"])
