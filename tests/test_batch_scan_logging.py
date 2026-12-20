@@ -87,3 +87,29 @@ def test_single_file_is_queued_without_an_error(tmp_path, caplog):
     assert summary["files_found"] == 1 and summary["queued"] == 1
     assert queue.call_count == 1
     assert "PUID/PGID" not in caplog.text
+
+
+def test_nothing_queued_says_why(tmp_path):
+    """#353: a /batch that found files but queued nothing must say so, not look silent."""
+    (tmp_path / "a.mkv").touch()
+    with patch.object(subgen, "gen_subtitles_queue", return_value=False):
+        summary = transcribe_existing(str(tmp_path))
+    assert summary["files_found"] == 1 and summary["queued"] == 0
+    assert summary["message"].startswith("Nothing was queued")
+
+
+def test_empty_folder_says_no_files_found(tmp_path):
+    assert transcribe_existing(str(tmp_path))["message"] == "No files found."
+
+
+def test_queued_files_need_no_message(tmp_path):
+    (tmp_path / "a.mkv").touch()
+    with patch.object(subgen, "gen_subtitles_queue", return_value=True):
+        summary = transcribe_existing(str(tmp_path))
+    assert summary["queued"] == 1 and "message" not in summary
+
+
+def test_missing_path_says_it_could_not_be_read(tmp_path):
+    summary = transcribe_existing(str(tmp_path / "missing"))
+    assert summary["errors"] == 1
+    assert summary["message"].startswith("Nothing was queued: 1 path(s) were missing or unreadable")
