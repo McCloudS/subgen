@@ -4734,8 +4734,9 @@ class _FolderScanner(threading.Thread):
     again after WATCH_POLL_SECONDS, and each quiet check doubles the wait, up to _SCAN_MAX_SECONDS or
     as long as _SCAN_BUDGET checks a second take to cover every folder. Quiet folders use the whole
     budget in a big tree, so folders that changed lately, and new ones, are checked first. A folder
-    that can't be listed keeps its last listing and is tried again; only its parent's listing drops
-    it. One scanner serves one root; _FolderScanners runs them."""
+    that can't be listed keeps its last listing and is tried again; it is dropped once its parent's
+    listing lacks it or it is found under another path. One scanner serves one root; _FolderScanners
+    runs them."""
 
     def __init__(self):
         super().__init__(daemon=True, name="watcher-scan")
@@ -4757,12 +4758,29 @@ class _FolderScanner(threading.Thread):
         """Add a folder unless it is already scanned under another path (a symlink loop)."""
         folder = _ScannedFolder(handler, *listing, interval)
         with self._lock:
+            owner = self._identities.get(folder.identity)
+        if owner is not None and self._moved_away(owner, folder.identity):
+            self._drop(owner)
+        with self._lock:
             if folder.identity in self._identities:
                 return False
             self._identities[folder.identity] = path
             self._folders[path] = folder
             self._push(folder, path)
         return True
+
+    def _moved_away(self, path, identity):
+        """Whether a scanned folder is no longer at its path. Its old parent may not be listable, so
+        that can't be left to the parent's next check."""
+        if path == self._root:
+            return False
+        try:
+            st = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except OSError:
+            return False
+        return (st.st_dev, st.st_ino) != identity
 
     def _drop(self, path):
         pending = [path]
@@ -4812,6 +4830,14 @@ class _FolderScanner(threading.Thread):
                     folder.due = time.monotonic() + folder.interval
                     self._push(folder, path)
 
+    @staticmethod
+    def _report(callback, event):
+        """The listing is already saved, so an error for one file must not lose the ones after it."""
+        try:
+            callback(event)
+        except Exception:
+            logging.exception(f"Failed to handle a change to {event.src_path}")
+
     def _compare(self, path, folder, identity, names):
         """Report what changed in a folder since its last listing, and scan its new subfolders."""
         with self._lock:
@@ -4830,15 +4856,15 @@ class _FolderScanner(threading.Thread):
                 self._drop(os.path.join(path, name))
         for name, (_, is_dir) in old.items():
             if not is_dir and name not in names:
-                folder.handler.on_deleted(FileDeletedEvent(os.path.join(path, name)))
+                self._report(folder.handler.on_deleted, FileDeletedEvent(os.path.join(path, name)))
         for name, entry in names.items():
             child = os.path.join(path, name)
             if not entry[1]:
                 if old.get(name) != entry:
-                    folder.handler.on_created(FileCreatedEvent(child))
+                    self._report(folder.handler.on_created, FileCreatedEvent(child))
             elif child not in self._folders:
-                # New, or not added by an earlier check: it couldn't be read, or the path it was
-                # moved from was still being scanned. Its own first check reports every file in it.
+                # New, or not added by an earlier check, e.g. because it couldn't be read. Its own
+                # first check reports every file in it.
                 try:
                     st = os.stat(child)
                 except OSError:
