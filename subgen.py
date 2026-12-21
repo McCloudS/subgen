@@ -49,6 +49,7 @@ import ctypes.util
 import errno
 import gc
 import hashlib
+import heapq
 import io
 import json
 import logging
@@ -96,7 +97,6 @@ from watchdog.events import (
     FileSystemEventHandler,
 )
 from watchdog.observers import Observer as EventObserver
-from watchdog.observers.polling import PollingObserver as Observer
 
 from language_code import LanguageCode
 
@@ -4401,7 +4401,7 @@ class NewFileHandler(FileSystemEventHandler):
         if event.is_directory or not (has_video_extension(file_path) or has_audio_extension(file_path)):
             return
         try:
-            size = os.path.getsize(file_path)
+            state = _file_state(file_path)
         except OSError:
             with _settling_lock:
                 _settling.pop(file_path, None)
@@ -4412,10 +4412,10 @@ class NewFileHandler(FileSystemEventHandler):
                 return
             previous = _settling.get(file_path)
             if previous is None:
-                _settling[file_path] = _Settling(now, size, now, 0)
+                _settling[file_path] = _Settling(now, state, now, 0)
             else:
                 _settling[file_path] = _Settling(
-                    now, size, previous.first_seen, previous.changes + (size != previous.size)
+                    now, state, previous.first_seen, previous.changes + (state != previous.state)
                 )
 
     def on_created(self, event):
@@ -4440,10 +4440,15 @@ _watched_roots = set()
 _watcher_lock = threading.Lock()
 _watcher_start_lock = threading.Lock()
 _watcher_stopped = False
-WATCH_POLL_SECONDS = 1.0
+WATCH_POLL_SECONDS = 1.0  # how soon a polled folder that just changed is checked again
+_SCAN_BUDGET = 50  # folder checks per second, for each polled root
+_SCAN_MAX_SECONDS = 30.0  # longest wait for a quiet folder, unless the budget needs longer
+_REPOLL_MAX_SECONDS = 300.0  # longest wait before trying again to poll a root that outgrew inotify
 _MOUNTS_FILE = "/proc/self/mounts"
 _INOTIFY_LIMIT_FILE = "/proc/sys/fs/inotify/max_user_watches"
 _inotify_folders = 0  # folders of the roots already chosen for events; reset by stop_watching()
+_event_watches = {}  # events root -> its watchdog watch; reset by stop_watching()
+_unwatched_folders = {}  # events root -> folders watchdog could not add an inotify watch for
 # Use events only on known local filesystems. Other mounts can miss remote changes.
 _LOCAL_FILESYSTEMS = frozenset({
     "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "bcachefs", "tmpfs",
@@ -4518,7 +4523,7 @@ def _watch_backend(path, mode, mounts):
     # The polling observer follows symlinked folders but recursive inotify does not.
     # watchdog also skips folders silently once the inotify watch limit is reached, so keep
     # a tree on polling when it would use over half the limit (roots share one limit).
-    # This is checked only here; folders added past the limit later are not detected.
+    # Folders added past the limit later are caught by _InotifyLimitHandler.
     limit = _inotify_watch_limit()
     symlinked, folders = _scan_tree(path, limit // 2 - _inotify_folders if limit else float("inf"))
     if symlinked:
@@ -4549,10 +4554,18 @@ WATCH_TICK_SECONDS = 1
 
 
 class _Settling(NamedTuple):
-    last_event: float  # monotonic time of the latest event or size change
-    size: int  # size recorded at that point
+    last_event: float  # monotonic time of the latest event or change
+    state: tuple  # _file_state() recorded at that point
     first_seen: float  # monotonic time of the first event for this path
-    changes: int  # how many times the size differed from the previous record
+    changes: int  # how many times the state differed from the previous record
+
+
+def _file_state(file_path):
+    """(size, modification time): what the settle worker watches for changes. A download that is
+    created at its full size and filled in place (qBittorrent and other libtorrent clients, with
+    sparse or preallocated files) never changes size, but every write moves its modification time."""
+    st = os.stat(file_path)
+    return st.st_size, st.st_mtime_ns
 
 
 _settling = {}
@@ -4584,15 +4597,15 @@ def _admit_settled(file_path, record):
             if file_path in _settling:
                 return  # a newer event arrived since it settled; that record settles again
         try:
-            size = os.path.getsize(file_path)
+            state = _file_state(file_path)
         except OSError:
             return  # the file is gone
-        if size != record.size:
+        if state != record.state:
             logging.debug(f"{file_path} changed while waiting to be checked, "
                           f"waiting another {WATCH_SETTLE_SECONDS:g}s")
             with _settling_lock:
                 if not _watcher_stopped and file_path not in _settling:
-                    _settling[file_path] = _Settling(time.monotonic(), size, record.first_seen, record.changes + 1)
+                    _settling[file_path] = _Settling(time.monotonic(), state, record.first_seen, record.changes + 1)
             return
         if _still_being_written(file_path):
             logging.debug(f"{file_path} is still locked by the program writing it, "
@@ -4629,27 +4642,28 @@ def _settle_files(stop_event):
         now = time.monotonic()
         with _settling_lock:
             pending = tuple(_settling.items())
-        for file_path, (last_event, size_at_event, first_seen, changes) in pending:
+        for file_path, (last_event, state_at_event, first_seen, changes) in pending:
             if stop_event.is_set():
                 return
-            # Read every waiting file's size each tick, not only when its window runs out.
+            # Read every waiting file's size and time each tick, not only when its window runs out.
             # Polling can miss a file growing (over Samba, watchdog reported no change for files
-            # that grew after they were first seen), and finding that only at the end of the
-            # window restarts the whole window from then instead of from the change.
+            # that grew after they were first seen), and the folder scanner doesn't report writes
+            # at all. Finding a change only at the end of the window restarts the whole window from
+            # then instead of from the change.
             try:
                 try:
-                    size = os.path.getsize(file_path)
+                    state = _file_state(file_path)
                 except OSError:
-                    size = None
+                    state = None
                 with _settling_lock:
                     current = _settling.get(file_path)
                     if current is None or current[0] != last_event:
                         continue
-                    if size is None:
+                    if state is None:
                         _settling.pop(file_path, None)
                         continue
-                    if size != size_at_event:
-                        _settling[file_path] = _Settling(time.monotonic(), size, first_seen, changes + 1)
+                    if state != state_at_event:
+                        _settling[file_path] = _Settling(time.monotonic(), state, first_seen, changes + 1)
                         continue
                     if now - last_event < WATCH_SETTLE_SECONDS:
                         continue
@@ -4664,7 +4678,7 @@ def _settle_files(stop_event):
                     record = _settling.pop(file_path)
                 logging.debug(
                     f"Settled {file_path} after {time.monotonic() - first_seen:.1f}s "
-                    f"({changes} size change{'' if changes == 1 else 's'}), checking it"
+                    f"({changes} change{'' if changes == 1 else 's'}), checking it"
                 )
                 jobs.put((file_path, record))
             except Exception:
@@ -4690,6 +4704,240 @@ def _stop_observer_nonblocking(observer):
         logging.exception("Failed to stop file watcher observer")
 
 
+class _ScannedFolder:
+    __slots__ = ("handler", "identity", "names", "interval", "due")
+
+    def __init__(self, handler, identity, names, interval):
+        self.handler, self.identity, self.names = handler, identity, names
+        self.interval = interval
+        self.due = time.monotonic()
+
+
+def _list_folder(path):
+    """(identity, {name: (inode, is_dir)}) of one folder."""
+    st = os.stat(path)
+    names = {}
+    with os.scandir(path) as entries:
+        for entry in entries:
+            try:
+                names[entry.name] = (entry.inode(), entry.is_dir())  # is_dir() follows symlinks
+            except OSError:
+                pass  # gone already
+    return (st.st_dev, st.st_ino), names
+
+
+class _FolderScanner(threading.Thread):
+    """Polls folders instead of files, for roots that can't use filesystem events. Each check lists
+    one folder and compares the names in it with the last listing; files that grow are left to the
+    settle worker. The folder's own time is no help: it ticks coarsely, and an SMB client can keep
+    serving a cached one while the listing changes. A folder that changed is checked
+    again after WATCH_POLL_SECONDS, and each quiet check doubles the wait, up to _SCAN_MAX_SECONDS or
+    as long as _SCAN_BUDGET checks a second take to cover every folder. Quiet folders use the whole
+    budget in a big tree, so folders that changed lately, and new ones, are checked first. A folder
+    that can't be listed keeps its last listing and is tried again; it is dropped once its parent's
+    listing lacks it or it is found under another path. One scanner serves one root; _FolderScanners
+    runs them."""
+
+    def __init__(self):
+        super().__init__(daemon=True, name="watcher-scan")
+        self._stopping = threading.Event()
+        self._lock = threading.Lock()  # guards _folders, _identities and the heaps
+        self._folders = {}  # path -> _ScannedFolder
+        self._root = None  # never dropped: nothing would add it again
+        self._identities = {}  # (st_dev, st_ino) -> path of every scanned folder
+        self._recent = []  # heap of (due, path): folders below the longest wait
+        self._quiet = []  # heap of (due, path): the rest
+
+    def _cap(self):
+        return max(_SCAN_MAX_SECONDS, len(self._folders) / _SCAN_BUDGET)
+
+    def _push(self, folder, path):
+        heapq.heappush(self._recent if folder.interval < self._cap() else self._quiet, (folder.due, path))
+
+    def _add(self, path, handler, listing, interval=WATCH_POLL_SECONDS):
+        """Add a folder unless it is already scanned under another path (a symlink loop)."""
+        folder = _ScannedFolder(handler, *listing, interval)
+        with self._lock:
+            owner = self._identities.get(folder.identity)
+        if owner is not None and self._moved_away(owner, folder.identity):
+            self._drop(owner)
+        with self._lock:
+            if folder.identity in self._identities:
+                return False
+            self._identities[folder.identity] = path
+            self._folders[path] = folder
+            self._push(folder, path)
+        return True
+
+    def _moved_away(self, path, identity):
+        """Whether a scanned folder is no longer at its path. Its old parent may not be listable, so
+        that can't be left to the parent's next check."""
+        if path == self._root:
+            return False
+        try:
+            st = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except OSError:
+            return False
+        return (st.st_dev, st.st_ino) != identity
+
+    def _drop(self, path):
+        pending = [path]
+        with self._lock:
+            while pending:
+                path = pending.pop()
+                folder = self._folders.pop(path, None)
+                if folder is None:
+                    continue
+                if self._identities.get(folder.identity) == path:
+                    del self._identities[folder.identity]
+                pending.extend(os.path.join(path, n) for n, (_, is_dir) in folder.names.items() if is_dir)
+
+    def schedule(self, handler, path, recursive=True):
+        # Record what exists now, like watchdog's first snapshot, so existing files aren't reported.
+        # A folder that can't be listed is left to its parent's first check, which adds it as new.
+        self._root = path
+        pending = [path]
+        while pending:
+            folder = pending.pop()
+            try:
+                listing = _list_folder(folder)
+            except OSError:
+                if folder == path:
+                    raise
+                continue
+            if self._add(folder, handler, listing, math.inf):  # just listed: start at the longest wait
+                pending.extend(os.path.join(folder, n) for n, (_, is_dir) in listing[1].items() if is_dir)
+
+    def _check(self, path):
+        with self._lock:
+            folder = self._folders.get(path)
+        if folder is None:
+            return
+        changed = False
+        try:
+            try:
+                identity, names = _list_folder(path)
+            except OSError:
+                return  # deleted, locked or on a share that is briefly unreachable: try again later
+            changed = names != folder.names
+            self._compare(path, folder, identity, names, changed)
+        finally:
+            with self._lock:
+                if self._folders.get(path) is folder:
+                    folder.interval = WATCH_POLL_SECONDS if changed else min(self._cap(), folder.interval * 2)
+                    folder.due = time.monotonic() + folder.interval
+                    self._push(folder, path)
+
+    @staticmethod
+    def _report(callback, event):
+        """The listing is already saved, so an error for one file must not lose the ones after it."""
+        try:
+            callback(event)
+        except Exception:
+            logging.exception(f"Failed to handle a change to {event.src_path}")
+
+    def _compare(self, path, folder, identity, names, changed):
+        """Report what changed in a folder since its last listing, and scan its new subfolders."""
+        with self._lock:
+            owner = self._identities.setdefault(identity, path)
+            if owner == path and identity != folder.identity:  # replaced, or its share was remounted
+                if self._identities.get(folder.identity) == path:
+                    del self._identities[folder.identity]
+                folder.identity = identity
+        if owner != path and path != self._root:
+            self._drop(path)  # now the same folder as one scanned under another path
+            return
+        old, folder.names = folder.names, names
+        if changed:
+            # Drop the folders that went away first, so a renamed one can be added under its new name.
+            for name, entry in old.items():
+                if entry[1] and names.get(name) != entry:
+                    self._drop(os.path.join(path, name))
+            for name, (_, is_dir) in old.items():
+                if not is_dir and name not in names:
+                    self._report(folder.handler.on_deleted, FileDeletedEvent(os.path.join(path, name)))
+            for name, entry in names.items():
+                if not entry[1] and old.get(name) != entry:
+                    self._report(folder.handler.on_created, FileCreatedEvent(os.path.join(path, name)))
+        for child in [os.path.join(path, name) for name, (_, is_dir) in names.items() if is_dir]:
+            if child not in self._folders:
+                # New, or not added by an earlier check, e.g. because it couldn't be read. Its own
+                # first check reports every file in it.
+                try:
+                    st = os.stat(child)
+                except OSError:
+                    continue
+                self._add(child, folder.handler, ((st.st_dev, st.st_ino), {}))
+
+    def run(self):
+        while not self._stopping.is_set():
+            began = time.monotonic()
+            with self._lock:
+                heaps = [h for h in (self._recent, self._quiet) if h]
+                heap = next((h for h in heaps if h[0][0] <= began), min(heaps, key=lambda h: h[0], default=None))
+                due, path = heap[0] if heap else (began + 1, None)
+                ready = due <= began
+                if ready:
+                    heapq.heappop(heap)
+                    ready = path in self._folders and self._folders[path].due == due
+            if not ready:
+                self._stopping.wait(min(1, max(0, due - time.monotonic())))
+                continue
+            try:
+                self._check(path)
+            except Exception:
+                logging.exception(f"Failed to check {path} for new files")
+            self._stopping.wait(max(0, began + 1 / _SCAN_BUDGET - time.monotonic()))
+
+    def stop(self):
+        self._stopping.set()
+
+
+class _FolderScanners:
+    """One _FolderScanner thread per root, as watchdog runs one emitter thread per root, so a root
+    on a slow share can't hold up the others. Same interface as the watchdog observer it replaces."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._scanners = []
+        self._started = self._stopped = False
+
+    def schedule(self, handler, path, recursive=True):
+        scanner = _FolderScanner()
+        scanner.schedule(handler, path)  # lists the whole root: not under the lock
+        with self._lock:
+            self._scanners.append(scanner)
+            if self._started and not self._stopped:
+                scanner.start()
+
+    def start(self):
+        with self._lock:
+            self._started = True
+            for scanner in self._scanners:
+                scanner.start()
+
+    def stop(self):
+        with self._lock:
+            self._stopped = True
+            scanners = list(self._scanners)
+        for scanner in scanners:
+            scanner.stop()
+
+    def join(self, timeout=None):
+        for scanner in list(self._scanners):
+            if scanner.ident is not None:
+                scanner.join(timeout)
+
+    def is_alive(self):
+        return any(scanner.is_alive() for scanner in list(self._scanners))
+
+    @property
+    def ident(self):
+        return 0 if self._started else None
+
+
 def _schedule_watch(path, use_events):
     """Schedule one root while holding _watcher_start_lock."""
     global _observer, _event_observer
@@ -4702,7 +4950,7 @@ def _schedule_watch(path, use_events):
             if use_events:
                 observer = _event_observer = EventObserver()
             else:
-                observer = _observer = Observer(timeout=WATCH_POLL_SECONDS)
+                observer = _observer = _FolderScanners()
 
     # Reads and closes do not affect file settling.
     event_filter = [FileCreatedEvent, FileModifiedEvent, FileMovedEvent, FileDeletedEvent] if use_events else None
@@ -4712,9 +4960,9 @@ def _schedule_watch(path, use_events):
     try:
         handler = NewFileHandler()
         if use_events:
-            observer.schedule(handler, path, recursive=True, event_filter=event_filter)
+            watch = observer.schedule(handler, path, recursive=True, event_filter=event_filter)
         else:
-            observer.schedule(handler, path, recursive=True)
+            watch = observer.schedule(handler, path, recursive=True)
         if created:
             observer.start()
         scheduled = True
@@ -4724,6 +4972,8 @@ def _schedule_watch(path, use_events):
             if not stopped:
                 if scheduled:
                     _watched_roots.add(path)
+                    if use_events:
+                        _event_watches[path] = watch
                 elif created:
                     if _event_observer is observer:
                         _event_observer = None
@@ -4732,6 +4982,74 @@ def _schedule_watch(path, use_events):
         if stopped or (created and not scheduled):
             _stop_observer_nonblocking(observer)
     return not stopped
+
+
+class _InotifyLimitHandler(logging.Handler):
+    """When a folder added to an events root later can't get an inotify watch, watchdog logs
+    "Unable to watch <folder>: inotify watch limit reached" and carries on, so files written there
+    would be missed. Move that root to polling."""
+
+    def emit(self, record):
+        args = record.args
+        if not (isinstance(record.msg, str) and record.msg.startswith("Unable to watch")
+                and isinstance(args, tuple) and len(args) == 2
+                and getattr(args[1], "errno", None) in (errno.ENOSPC, errno.EMFILE)):
+            return
+        folder = os.fsdecode(args[0])
+        with _watcher_lock:
+            root = next((r for r in _event_watches if _within_watch_root(folder, r)), None)
+            if root is None:
+                return
+            first = root not in _unwatched_folders
+            _unwatched_folders.setdefault(root, set()).add(folder)
+        if first:
+            threading.Thread(target=_poll_instead, args=(root,), daemon=True, name="watcher-repoll").start()
+
+
+logging.getLogger("watchdog.observers.inotify").addHandler(_InotifyLimitHandler())
+
+
+def _poll_instead(root):
+    """Poll an events root that outgrew the inotify watch limit, retrying until that works."""
+    logging.warning(f"{root} now has more folders than fs.inotify.max_user_watches allows, polling it. "
+                    f"Raise fs.inotify.max_user_watches to watch it with events after a restart.")
+    delay = WATCH_POLL_SECONDS
+    while True:
+        try:
+            _move_to_polling(root)
+            return
+        except (OSError, RuntimeError) as e:
+            logging.warning(f"Cannot poll {root}: {e}. Folders in it without an inotify watch are not watched. "
+                            f"Trying again in {delay:g}s.")
+        if _settle_stop.wait(delay):  # set by stop_watching()
+            return
+        delay = min(delay * 2, _REPOLL_MAX_SECONDS)
+
+
+def _move_to_polling(root):
+    """Start polling an events root, then drop its events watch. Raises if polling can't start."""
+    with _watcher_start_lock:
+        with _watcher_lock:
+            watch, observer = _event_watches.get(root), _event_observer
+        if watch is None or observer is None:
+            return  # the watcher was stopped
+        if not _schedule_watch(root, False):  # events keep covering the rest during the first listing
+            return
+        try:
+            observer.unschedule(watch)  # joins the emitter, so no more folders fail after this
+        except Exception:
+            logging.debug(f"Events watch for {root} was already gone", exc_info=True)
+        with _watcher_lock:
+            _event_watches.pop(root, None)
+            folders = _unwatched_folders.pop(root, set())
+        # Files written to those folders before the scanner listed them were never reported. One
+        # reported twice (nested folders, or seen by the scanner too) is merged by the settle worker.
+        handler = NewFileHandler()
+        for top in folders:
+            for folder, _, files in os.walk(top):
+                for name in files:
+                    handler.on_created(FileCreatedEvent(os.path.join(folder, name)))
+        logging.info(f"Watching for new files in {root} (polling, inotify watch limit reached)")
 
 
 def _watch_folders(paths):
@@ -4783,8 +5101,7 @@ def _watch_folders(paths):
                                     f"Falling back to polling. {hint} WATCH_MODE=poll to use polling directly.")
                     use_events, reason = False, "events unavailable"
             if not use_events:
-                # A root that vanished, or a tree too deep for watchdog's snapshot (RecursionError),
-                # must not leave the roots after it unwatched.
+                # A root that vanished must not leave the roots after it unwatched.
                 try:
                     if not _schedule_watch(path, False):
                         return
@@ -4809,6 +5126,8 @@ def stop_watching():
         _admit_jobs = None
         _admit_threads = []
         _watched_roots.clear()
+        _event_watches.clear()
+        _unwatched_folders.clear()
         _inotify_folders = 0
         _settle_stop.set()
     try:
