@@ -465,6 +465,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 task_type = item.get("type", "transcribe")
                 priority = 0 if task_type == "detect_language" else (1 if task_type == "asr" else 2)
                 
+                if _mermeow_mode() == "overflow":
+                    item.setdefault("queued_at", time.time())
+                if _mermeow_mode() == "playback" and item.get("playback"):
+                    priority = 0
                 # PriorityQueue needs a strictly unique tie-breaker so dicts are never
                 # compared when consecutive puts share the same clock tick.
                 seq = self._seq
@@ -555,7 +559,7 @@ def transcription_worker():
             elif task_type == "asr":
                 asr_task_worker(task)
             else: # transcribe
-                gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'))
+                gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'), job=task)
                 
                 # --- METADATA REFRESH LOGIC ---
                 if 'plex_item_id' in task:
@@ -1264,7 +1268,7 @@ def receive_tautulli_webhook(
             fullpath = file
             logging.debug(f"Full file path: {fullpath}")
 
-            gen_subtitles_queue(path_mapping(fullpath), transcribe_or_translate)
+            gen_subtitles_queue(path_mapping(fullpath), transcribe_or_translate, playback=event == "played")
     else:
         return {
             "message": "This doesn't appear to be a properly configured Tautulli webhook, please review the instructions again!"}
@@ -1293,7 +1297,8 @@ def receive_plex_webhook(
             gen_subtitles_queue(
                 path_mapping(fullpath), 
                 transcribe_or_translate, 
-                plex_item_id=rating_key, 
+                playback=event == "media.play",
+                plex_item_id=rating_key,
                 plex_server=plexserver, 
                 plex_token=plextoken
             )
@@ -1367,6 +1372,7 @@ def receive_jellyfin_webhook(
             gen_subtitles_queue(
                 path_mapping(fullpath), 
                 transcribe_or_translate,
+                playback=NotificationType == "PlaybackStart",
                 jellyfin_item_id=ItemId,
                 jellyfin_server=jellyfinserver,
                 jellyfin_token=jellyfintoken
@@ -1399,7 +1405,7 @@ def receive_emby_webhook(
     if (event == "library.new" and procaddedmedia) or (event == "playback.start" and procmediaonplay):
         fullpath = data_dict['Item']['Path']
         logging.debug(f"Full file path: {fullpath}")
-        gen_subtitles_queue(path_mapping(fullpath), transcribe_or_translate)
+        gen_subtitles_queue(path_mapping(fullpath), transcribe_or_translate, playback=event == "playback.start")
 
     return ""
     
@@ -1745,6 +1751,120 @@ def apply_timestamp_offset(result: TranscriptionResult, offset: float) -> None:
     logging.info(f"Applied +{offset:.3f}s timestamp offset to {len(result.segments)} segments")
 
 
+def _mermeow_mode():
+    return os.getenv("MERMEOW_MODE", "disabled").strip().lower()
+
+
+def _mermeow_reserve(seconds, fingerprint):
+    """Reserve before POST. A lost reply must not let another worker spend the same allowance."""
+    hours = float(os.getenv("MERMEOW_MAX_HOURS_PER_MONTH", "20"))
+    if not math.isfinite(hours) or hours <= 0 or seconds <= 0:
+        return False
+    path = os.getenv("MERMEOW_USAGE_DB") or os.path.join(model_location, "mermeow-usage.sqlite3")
+    if path == ":memory:":
+        return False
+    month = time.strftime("%Y-%m", time.gmtime())
+    with closing(sqlite3.connect(path, timeout=5)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS usage(month TEXT, fingerprint TEXT, seconds INTEGER, "
+                   "PRIMARY KEY(month, fingerprint))")
+        db.execute("DELETE FROM usage WHERE month < ?", (month,))
+        used = db.execute("SELECT COALESCE(SUM(seconds),0) FROM usage WHERE month=?", (month,)).fetchone()[0]
+        if used + seconds > hours * 3600:
+            return False
+        return db.execute("INSERT OR IGNORE INTO usage VALUES(?,?,?)", (month, fingerprint, seconds)).rowcount == 1
+
+
+def _mermeow_pcm(wav):
+    # ffmpeg pipe WAVs can have an unknown frame count. Measure actual PCM, never forward a container.
+    with wave.open(io.BytesIO(wav), "rb") as stream:
+        if (stream.getframerate(), stream.getnchannels(), stream.getsampwidth()) != (16000, 1, 2):
+            raise ValueError("Expected 16 kHz mono PCM")
+        return stream.readframes(len(wav) // 2)
+
+
+def _mermeow_upload_pcm(content, encode):
+    if not encode:
+        return content
+    with tempfile.NamedTemporaryFile(prefix="subgen_audio_") as tmp:
+        tmp.write(content)
+        tmp.flush()
+        return _mermeow_pcm(_media_file_to_wav(tmp.name))
+
+
+def _mermeow_request(audio, task, language):
+    url = os.getenv("MERMEOW_URL", "").strip().rstrip("/")
+    if not re.fullmatch(r"https://(?:www[.])?mermeow[.]com/t/sgh_[A-Za-z0-9_-]+", url):
+        logging.warning("mermeow requires a personal HTTPS provider URL. Keeping this job local.")
+        return None
+    pcm = audio()
+    if not pcm or len(pcm) % 2:
+        return None
+    params = {"task": task, "encode": "false", "output": "json"}
+    if language:
+        params["language"] = language
+    digest = hashlib.sha256(pcm)
+    digest.update(json.dumps(params, sort_keys=True).encode())
+    if not _mermeow_reserve(math.ceil(len(pcm) / 32000), digest.hexdigest()):
+        logging.info("mermeow budget exhausted or audio already submitted this month. Using local processing.")
+        return None
+    response = requests.post(url + "/asr", params=params, timeout=(10, 600), allow_redirects=False,
+                             files={"audio_file": ("audio.raw", pcm, "application/octet-stream")})
+    if response.status_code != 200:
+        logging.warning("mermeow returned HTTP %s. No cloud retry.", response.status_code)
+        return None
+    body = response.json()
+    segments = body["segments"]
+    if not isinstance(segments, list) or not isinstance(body["language"], str):
+        raise ValueError("Invalid transcription")
+    for cue in segments:
+        if not (isinstance(cue["text"], str) and math.isfinite(cue["end"]) and
+                0 <= cue["start"] < cue["end"]):
+            raise ValueError("Invalid subtitle cue")
+    return TranscriptionResult(segments=segments, language=body["language"])
+
+
+def _route_transcription(local, audio, task, language, job):
+    """Only inference errors trigger fallback. Never retry a paid job for a failed subtitle write."""
+    mode = _mermeow_mode()
+    if mode not in ("fallback", "overflow", "cloud", "playback"):
+        return local()
+
+    def remote():
+        try:
+            return _mermeow_request(audio, task, language)
+        except Exception as exc:
+            # HTTP exceptions can contain the account URL.
+            logging.warning("mermeow unavailable (%s). No cloud retry.", type(exc).__name__)
+            return None
+
+    if mode == "fallback":
+        try:
+            return local()
+        except Exception:
+            result = remote()
+            if result is None:
+                raise
+            return result
+    if mode == "playback" and not job.get("playback"):
+        return local()
+    if mode == "overflow":
+        try:
+            threshold = int(os.getenv("MERMEOW_QUEUE_THRESHOLD", "10"))
+            minutes = float(os.getenv("MERMEOW_MAX_WAIT_MINUTES", "15"))
+            if threshold < 0 or not math.isfinite(minutes) or minutes < 0:
+                return_local = True
+            else:
+                waited = time.time() - job.get("queued_at", time.time())
+                return_local = task_queue.qsize() < threshold and (minutes == 0 or waited < minutes * 60)
+        except ValueError:
+            return_local = True
+        if return_local:
+            return local()
+    result = remote()
+    return result if result is not None else local()
+
+
 def asr_task_worker(task_data: dict) -> None:
     """
     Worker function that processes ASR tasks from the queue. 
@@ -1762,43 +1882,48 @@ def asr_task_worker(task_data: dict) -> None:
         file_content = task_data['audio_content']
         encode = task_data['encode']
         
-        start_model()
 
         display_name = os.path.basename(video_file) if video_file else task_id
 
         # Detect audio start_time offset from source file (if accessible)
         audio_offset = get_audio_start_time(video_file) if video_file else 0.0
 
-        if transcribe_backend == 'whispercpp':
-            audio = _audio_for_whispercpp(file_content, encode)
-            result = _transcribe_whispercpp(audio, task, language or '', display_name)
-        else:
-            # Build faster-whisper kwargs; strip any stable-ts-specific keys from SUBGEN_KWARGS.
-            # Merge so caller-supplied values win over the defaults (restores main-branch behaviour
-            # where args.update(kwargs) meant user kwargs overrode defaults rather than colliding).
-            fw_kwargs = {k: v for k, v in kwargs.items() if k not in _STABLE_TS_KWARGS}
-            fw_call = {
-                "task": task,
-                "language": language or None,
-                "word_timestamps": True,
-                "vad_filter": vad_filter,
-                "condition_on_previous_text": False,
-                **fw_kwargs,
-            }
-
-            # Prepare audio: encoded bytes → BytesIO (in-memory); raw PCM → numpy float32
-            if encode:
-                audio = io.BytesIO(file_content)
+        def local():
+            start_model()
+            if transcribe_backend == 'whispercpp':
+                audio = _audio_for_whispercpp(file_content, encode)
+                result = _transcribe_whispercpp(audio, task, language or '', display_name)
             else:
-                audio = np.frombuffer(file_content, np.int16).flatten().astype(np.float32) / 32768.0
+                # Build faster-whisper kwargs; strip any stable-ts-specific keys from SUBGEN_KWARGS.
+                # Merge so caller-supplied values win over the defaults (restores main-branch behaviour
+                # where args.update(kwargs) meant user kwargs overrode defaults rather than colliding).
+                fw_kwargs = {k: v for k, v in kwargs.items() if k not in _STABLE_TS_KWARGS}
+                fw_call = {
+                    "task": task,
+                    "language": language or None,
+                    "word_timestamps": True,
+                    "vad_filter": vad_filter,
+                    "condition_on_previous_text": False,
+                    **fw_kwargs,
+                }
 
-            fw_segments_gen, info = model.transcribe(audio, **fw_call)
-            fw_segments = _consume_segments_with_progress(fw_segments_gen, info, display_name)
-            words = extract_words(fw_segments)
-            result = TranscriptionResult(
-                segments=split_segments(words, display_name),
-                language=info.language,
-            )
+                # Prepare audio: encoded bytes → BytesIO (in-memory); raw PCM → numpy float32
+                if encode:
+                    audio = io.BytesIO(file_content)
+                else:
+                    audio = np.frombuffer(file_content, np.int16).flatten().astype(np.float32) / 32768.0
+
+                fw_segments_gen, info = model.transcribe(audio, **fw_call)
+                fw_segments = _consume_segments_with_progress(fw_segments_gen, info, display_name)
+                words = extract_words(fw_segments)
+                result = TranscriptionResult(
+                    segments=split_segments(words, display_name),
+                    language=info.language,
+                )
+            return result
+
+        result = _route_transcription(
+            local, lambda: _mermeow_upload_pcm(file_content, encode), task, language, task_data)
 
         # Apply audio start_time offset to compensate for container timing
         if audio_offset > 0:
@@ -3106,7 +3231,7 @@ def send_completion_webhook(source_file_path: str, subtitle_file_path: str, lang
     except Exception as e:
         logging.error(f"Failed to send completion webhook: {e}")
 
-def gen_subtitles(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, audio_tracks=None) -> None:
+def gen_subtitles(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, audio_tracks=None, job=None) -> None:
     """Generates subtitles for a video file.
 
     Args:
@@ -3117,7 +3242,6 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
     """
 
     try:
-        start_model()
 
         # Check if the file is an audio file before trying to extract audio
         file_name, file_extension = os.path.splitext(file_path)
@@ -3126,37 +3250,44 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         extracted_audio_file = handle_multiple_audio_tracks(file_path, force_language, audio_tracks=audio_tracks)
         display_name = os.path.basename(file_path)
 
-        if transcribe_backend == 'whispercpp':
-            # A chosen track arrives as WAV bytes; otherwise extract the default audio track.
-            audio_bytes = extracted_audio_file or _media_file_to_wav(file_path)
-            if not audio_bytes:
-                raise RuntimeError(f"could not extract audio from {display_name}")
-            result = _transcribe_whispercpp(
-                audio_bytes, transcription_type, force_language.to_iso_639_1() or '', display_name,
-            )
-        else:
-            data = file_path
-            if extracted_audio_file:
-                # handle_multiple_audio_tracks returns WAV bytes; wrap in BytesIO for faster-whisper
-                data = io.BytesIO(extracted_audio_file)
+        def local():
+            start_model()
+            if transcribe_backend == 'whispercpp':
+                # A chosen track arrives as WAV bytes; otherwise extract the default audio track.
+                audio_bytes = extracted_audio_file or _media_file_to_wav(file_path)
+                if not audio_bytes:
+                    raise RuntimeError(f"could not extract audio from {display_name}")
+                result = _transcribe_whispercpp(
+                    audio_bytes, transcription_type, force_language.to_iso_639_1() or '', display_name,
+                )
+            else:
+                data = file_path
+                if extracted_audio_file:
+                    # handle_multiple_audio_tracks returns WAV bytes; wrap in BytesIO for faster-whisper
+                    data = io.BytesIO(extracted_audio_file)
 
-            fw_kwargs = {k: v for k, v in kwargs.items() if k not in _STABLE_TS_KWARGS}
-            fw_call = {
-                "language": force_language.to_iso_639_1() or None,
-                "task": transcription_type,
-                "word_timestamps": True,
-                "vad_filter": vad_filter,
-                "condition_on_previous_text": False,
-                **fw_kwargs,
-            }
+                fw_kwargs = {k: v for k, v in kwargs.items() if k not in _STABLE_TS_KWARGS}
+                fw_call = {
+                    "language": force_language.to_iso_639_1() or None,
+                    "task": transcription_type,
+                    "word_timestamps": True,
+                    "vad_filter": vad_filter,
+                    "condition_on_previous_text": False,
+                    **fw_kwargs,
+                }
 
-            fw_segments_gen, info = model.transcribe(data, **fw_call)
-            fw_segments = _consume_segments_with_progress(fw_segments_gen, info, display_name)
-            words = extract_words(fw_segments)
-            result = TranscriptionResult(
-                segments=split_segments(words, display_name),
-                language=info.language,
-            )
+                fw_segments_gen, info = model.transcribe(data, **fw_call)
+                fw_segments = _consume_segments_with_progress(fw_segments_gen, info, display_name)
+                words = extract_words(fw_segments)
+                result = TranscriptionResult(
+                    segments=split_segments(words, display_name),
+                    language=info.language,
+                )
+            return result
+
+        result = _route_transcription(
+            local, lambda: _mermeow_pcm(extracted_audio_file or _media_file_to_wav(file_path)),
+            transcription_type, force_language.to_iso_639_1() or None, job or {})
 
         if not result.segments:
             logging.info(f"No speech found in {display_name}; no subtitle written.")
