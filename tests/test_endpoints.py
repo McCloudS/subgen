@@ -168,7 +168,7 @@ class TestJellyfin:
     def test_item_added_queues_file(self, client, monkeypatch):
         monkeypatch.setattr(subgen, "procaddedmedia", True)
         with (
-            patch.object(subgen, "get_jellyfin_file_name", return_value="/media/show.mkv"),
+            patch.object(subgen, "get_jellyfin_item", return_value=({"Path": "/media/show.mkv"}, "admin")),
             patch.object(subgen, "gen_subtitles_queue") as mock_q,
         ):
             resp = client.post(
@@ -182,7 +182,7 @@ class TestJellyfin:
     def test_playback_start_queues_file(self, client, monkeypatch):
         monkeypatch.setattr(subgen, "procmediaonplay", True)
         with (
-            patch.object(subgen, "get_jellyfin_file_name", return_value="/media/show.mkv"),
+            patch.object(subgen, "get_jellyfin_item", return_value=({"Path": "/media/show.mkv"}, "admin")),
             patch.object(subgen, "gen_subtitles_queue") as mock_q,
         ):
             resp = client.post(
