@@ -4094,6 +4094,22 @@ def is_valid_subtitle_language(subtitle_parts: list[str], target_language: Langu
     """Checks if any part of the subtitle name matches the target language."""
     return any(LanguageCode.from_string(part) == target_language for part in subtitle_parts)
 
+_MEDIA_ITEM_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _media_item_id(item_id) -> str:
+    """Return item_id for use as one segment of a Plex or Jellyfin URL, or raise ValueError.
+
+    IDs come from webhook bodies, and these requests carry the media server token. An ID holding
+    "../", "?" or "#" would send the token to an endpoint the webhook's sender chose. Escaping is
+    not enough: ".." has nothing to escape and is still resolved as a parent path.
+    """
+    item_id = str(item_id)
+    if not _MEDIA_ITEM_ID.fullmatch(item_id):
+        raise ValueError(f"Invalid media item ID: {item_id!r}")
+    return item_id
+
+
 def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = False):
     """
     Get the next episode's ratingKey based on the current episode in Plex.
@@ -4106,7 +4122,7 @@ def get_next_plex_episode(current_episode_rating_key, stay_in_season: bool = Fal
     """
     try:
         # Get current episode's metadata to fetch parent (season) ratingKey
-        url = f"{plexserver}/library/metadata/{current_episode_rating_key}"
+        url = f"{plexserver}/library/metadata/{_media_item_id(current_episode_rating_key)}"
         headers = {"X-Plex-Token": plextoken}
         response = requests.get(url, headers=headers)
         response.raise_for_status()
@@ -4212,7 +4228,7 @@ def get_plex_file_name(itemid: str, server_ip: str, plex_token: str) -> str:
         The full path to the file.
     """
 
-    url = f"{server_ip}/library/metadata/{itemid}"
+    url = f"{server_ip}/library/metadata/{_media_item_id(itemid)}"
 
     headers = {
         "X-Plex-Token": plex_token,
@@ -4244,7 +4260,7 @@ def refresh_plex_metadata(itemid: str, server_ip: str, plex_token: str) -> None:
     """
 
     # Plex API endpoint to refresh metadata for a specific item
-    url = f"{server_ip}/library/metadata/{itemid}/refresh"
+    url = f"{server_ip}/library/metadata/{_media_item_id(itemid)}/refresh"
 
     # Headers to include the Plex token for authentication
     headers = {
@@ -4274,7 +4290,7 @@ def refresh_jellyfin_metadata(itemid: str, server_ip: str, jellyfin_token: str) 
     """
 
     # Jellyfin API endpoint to refresh metadata for a specific item
-    url = f"{server_ip}/Items/{itemid}/Refresh?MetadataRefreshMode=FullRefresh"
+    url = f"{server_ip}/Items/{_media_item_id(itemid)}/Refresh?MetadataRefreshMode=FullRefresh"
 
     # Headers to include the Jellyfin token for authentication
     headers = {
@@ -4300,6 +4316,7 @@ def get_jellyfin_file_name(item_id: str, jellyfin_url: str, jellyfin_token: str)
         The full path to the file.
     """
 
+    item_id = _media_item_id(item_id)  # before any request goes out
     headers = {
         "Authorization": f"MediaBrowser Token={jellyfin_token}",
     }
