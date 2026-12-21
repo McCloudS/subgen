@@ -125,7 +125,55 @@ Don't have the hardware to run Whisper yourself, or don't want another container
 * **Same Bazarr setup:** the same Whisper provider settings as Subgen, with your mermeow URL as the endpoint, so switching between the two is just changing that one field.
 * **Translate into any language:** Whisper only translates into English. With Bazarr's OpenAI-compatible translator (Settings → Providers → Translating), mermeow also translates subtitles into Spanish, German, Japanese, Korean and other languages: paste the same mermeow URL as the API base URL. It comes with any plan or one-time pack and is charged at 0.6 seconds of your time per line, about 6 minutes for a typical episode. In my tests it beat Google Translate, most clearly in Chinese, Japanese and Korean.
 
-mermeow only works through Bazarr (no Plex, Jellyfin, Emby or Tautulli webhooks). Only the audio Bazarr sends is uploaded, and it's deleted when the job finishes. Subgen itself stays free and open source, and running it on your own hardware is still the main way to use it.
+You can also [generate SRT or VTT in your browser](https://mermeow.com/transcribe).
+Select a local file and audio track, review the audio size and duration, then confirm the upload.
+For a backlog, enter the movie and episode totals from Bazarr's Wanted pages in the
+[manual calculator](https://mermeow.com/#library). Adjust runtimes and choose one-time or monthly.
+The quote includes volume bonuses. Enter the amount on GitHub Sponsors with the same GitHub account.
+No Bazarr API key is required.
+
+### Optional mermeow routing for self-hosted Subgen
+
+By default, transcription stays local. To allow paid cloud processing, create a dedicated provider URL
+in your [mermeow account](https://mermeow.com/account), preferably with its own hour limit. Store the
+URL privately and set these variables on the Subgen service. Restart after changing them.
+
+```yaml
+environment:
+  MERMEOW_MODE: fallback
+  MERMEOW_URL: ${MERMEOW_URL}
+  MERMEOW_MAX_HOURS_PER_MONTH: "20"
+  MERMEOW_QUEUE_THRESHOLD: "10"
+  MERMEOW_MAX_WAIT_MINUTES: "15"
+  MERMEOW_USAGE_DB: /models/mermeow-usage.sqlite3
+```
+
+Use a persistent, writable local volume for the database. The default path is under MODEL_PATH.
+Keep the URL out of source control and screenshots. Anyone with the URL can spend its hours.
+Only enable routing if you consent to sending audio for eligible files and API requests to mermeow.
+Restrict who can submit jobs. Subgen sends mono 16 kHz PCM with the task and language, using a generic filename.
+Local subtitle writing, naming and media server refresh still run on your machine.
+
+| MERMEOW_MODE | When Subgen uses mermeow |
+|---|---|
+| disabled | Never, even with a URL configured. This is the default. |
+| fallback | A local model load or inference raises an error. Silence and subtitle write errors do not trigger a paid request. |
+| overflow | At worker pickup, at least 10 other jobs are waiting, or this job waited 15 minutes. Set the wait to 0 to disable the timer. |
+| playback | Prioritize a newly queued playback item from Plex, Jellyfin, Emby or Tautulli. Enable playback processing in your webhook settings. Added items and future episodes stay local. |
+| cloud | Try hosted transcription first for file and ASR jobs. Local language detection, if enabled, still uses the local model. |
+
+Choose one mode. Routing uses the existing workers. It does not preempt running work or duplicate an
+already queued file. In cloud-first modes, unavailable service, insufficient credits or a local cap send
+the job to the local backend. Keep a working local backend installed. In fallback mode the original local
+error is reported if the cloud attempt fails too.
+
+The local cap defaults to 20 audio hours per UTC calendar month. Zero disables spending.
+Subgen reserves duration rounded up to whole seconds before sending. Failed and timed-out attempts still
+count toward this conservative local limit, even when the provider charges nothing. Identical audio, task
+and language are submitted at most once per month per ledger. A repeat uses local processing.
+The ledger keeps monthly audio fingerprints and seconds, without audio or URLs. Removing it resets local
+accounting. Separate installations have separate limits. Actual charges and remaining credit are shown
+in your mermeow account. A missing or unwritable ledger prevents cloud submission.
 
 ---
 

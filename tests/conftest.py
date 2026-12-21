@@ -10,6 +10,8 @@ from unittest.mock import MagicMock
 
 # Keep tests hermetic: with TRANSCRIBE_BACKEND=auto, a whisper-cli on PATH would select
 # whisper.cpp and download real models. Tests that need whisper.cpp set it explicitly.
+os.environ["MERMEOW_MODE"] = "disabled"  # Tests never use a real paid provider.
+os.environ.pop("MERMEOW_URL", None)
 os.environ.setdefault("TRANSCRIBE_BACKEND", "faster-whisper")
 os.environ.setdefault("QUEUE_FILE", "")  # tests that want persistence pass their own path
 os.environ.setdefault("PROBE_CACHE_PATH", "none")  # the default would create a db under ./models
