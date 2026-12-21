@@ -941,7 +941,10 @@ def test_event_watched_roots_share_the_inotify_limit(watcher, monkeypatch, tmp_p
         in caplog.messages
 
 
-def test_events_root_that_outgrows_the_inotify_limit_moves_to_polling(watcher, monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("failed_attempts", [0, 2])
+def test_events_root_that_outgrows_the_inotify_limit_moves_to_polling(
+    watcher, monkeypatch, tmp_path, caplog, failed_attempts
+):
     inotify_c = pytest.importorskip("watchdog.observers.inotify_c")
     monkeypatch.setenv("WATCH_MODE", "events")
     caplog.set_level(logging.INFO)
@@ -966,6 +969,16 @@ def test_events_root_that_outgrows_the_inotify_limit_moves_to_polling(watcher, m
         return real_add_callback(self, path, *args)
 
     monkeypatch.setattr(inotify_c.InotifyFD, "add_callback", add_callback)
+    # The share can also fail just then: polling can't start until the root can be listed again.
+    failures = [OSError(errno.EIO, "Input/output error")] * failed_attempts
+    list_folder = subgen._list_folder
+
+    def flaky_list_folder(path):
+        if path == str(root) and failures:
+            raise failures.pop()
+        return list_folder(path)
+
+    monkeypatch.setattr(subgen, "_list_folder", flaky_list_folder)
     extras = root / "season" / "extras"
     extras.mkdir(parents=True)
     early = extras / "e01.mkv"  # written before the root moves to polling
@@ -975,7 +988,8 @@ def test_events_root_that_outgrows_the_inotify_limit_moves_to_polling(watcher, m
     late.write_bytes(b"x")
 
     _wait_for(lambda: {str(early), str(late)} <= set(admitted), timeout=TEST_SETTLE_SECONDS + 5)
-    assert "now has more folders than fs.inotify.max_user_watches allows" in caplog.text
+    assert caplog.text.count("now has more folders than fs.inotify.max_user_watches allows") == 1
+    assert caplog.text.count(f"Cannot poll {root}") == failed_attempts
     assert subgen._event_observer is observer and not observer.emitters
     assert str(root) not in subgen._event_watches and str(root) in subgen._watched_roots
     time.sleep(TEST_SETTLE_SECONDS * 2)
@@ -1158,3 +1172,188 @@ def test_folder_scanner_keeps_a_slow_root_from_holding_up_another(watcher, monke
     _wait_for(lambda: admitted, timeout=10)
     assert time.monotonic() - began < TEST_SETTLE_SECONDS + 1.5
     assert admitted == [str(small / "e01.mkv")]
+
+
+def _watch_and_record(monkeypatch, root):
+    admitted = []
+    monkeypatch.setattr(subgen, "gen_subtitles_queue", lambda path, *args: admitted.append(path) or True)
+    subgen._watch_folders((str(root),))
+    return admitted
+
+
+@pytest.mark.parametrize("new_parent", ["tv", "kids"])
+def test_folder_scanner_keeps_polling_a_renamed_folder(watcher, monkeypatch, tmp_path, new_parent):
+    old, new = tmp_path / "tv" / "Show", tmp_path / new_parent / "Show (2024)"
+    (old / "Season 01").mkdir(parents=True)
+    (tmp_path / "kids").mkdir()
+    admitted = _watch_and_record(monkeypatch, tmp_path)
+    # When it moves to another parent, hold back every check of the old path until the new parent
+    # has been listed, so the folder is found there while it is still scanned under its old path.
+    new_parent_listed = threading.Event()
+    list_folder = subgen._list_folder
+
+    def ordered_list_folder(path):
+        if new_parent != "tv" and path.startswith(str(old.parent)) and not new_parent_listed.is_set():
+            raise OSError(errno.EIO, "Input/output error")
+        listing = list_folder(path)
+        if path == str(new.parent) and new.name in listing[1]:
+            new_parent_listed.set()
+        return listing
+
+    monkeypatch.setattr(subgen, "_list_folder", ordered_list_folder)
+    old.rename(new)
+    _wait_for(new_parent_listed.is_set)
+    time.sleep(TEST_POLL_SECONDS * 10)
+
+    episode = new / "Season 01" / "e01.mkv"
+    episode.write_bytes(b"media")
+    _wait_for(lambda: admitted, timeout=TEST_SETTLE_SECONDS + 5)
+    assert admitted == [str(episode)]
+
+
+@pytest.mark.parametrize("checked_first", ["old path", "new parent"])
+def test_folder_scanner_follows_a_folder_moved_out_of_an_unreadable_parent(
+    watcher, monkeypatch, tmp_path, checked_first
+):
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        pytest.skip("needs a user that permissions apply to")
+    old, new = tmp_path / "tv" / "Show", tmp_path / "kids" / "Show"
+    old.mkdir(parents=True)
+    new.parent.mkdir()
+    admitted = _watch_and_record(monkeypatch, tmp_path)
+    first, second = (old, new.parent) if checked_first == "old path" else (new.parent, old)
+    moved, first_checked = threading.Event(), threading.Event()
+    list_folder = subgen._list_folder
+
+    def ordered_list_folder(path):
+        if path == str(second) and not first_checked.is_set():
+            raise OSError(errno.EIO, "Input/output error")
+        after_move = moved.is_set()
+        try:
+            return list_folder(path)
+        finally:
+            if path == str(first) and after_move:
+                first_checked.set()
+
+    monkeypatch.setattr(subgen, "_list_folder", ordered_list_folder)
+    old.rename(new)
+    old.parent.chmod(0o111)  # its folders can be opened by name but not listed
+    moved.set()
+    try:
+        _wait_for(first_checked.is_set)
+        episode = new / "e01.mkv"
+        episode.write_bytes(b"media")
+        _wait_for(lambda: admitted, timeout=TEST_SETTLE_SECONDS + 5)
+        assert admitted == [str(episode)]
+    finally:
+        old.parent.chmod(0o755)
+
+
+def test_folder_scanner_reports_the_other_files_when_one_fails(watcher, monkeypatch, tmp_path, caplog):
+    root, outside = tmp_path / "library", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    for i in range(3):
+        (outside / f"e0{i}.mkv").write_bytes(b"media")
+    admitted = _watch_and_record(monkeypatch, root)
+    failed = []
+    on_created = subgen.NewFileHandler.on_created
+
+    def fail_once(self, event):
+        if not failed:
+            failed.append(event.src_path)
+            raise RuntimeError("unexpected")
+        on_created(self, event)
+
+    monkeypatch.setattr(subgen.NewFileHandler, "on_created", fail_once)
+    outside.rename(root / "Show")  # so one listing finds all of them
+    _wait_for(lambda: len(admitted) == 2, timeout=TEST_SETTLE_SECONDS + 5)
+    assert sorted(admitted + failed) == [str(root / "Show" / f"e0{i}.mkv") for i in range(3)]
+    assert f"Failed to handle a change to {failed[0]}" in caplog.text
+
+
+def test_folder_scanner_picks_up_a_folder_it_could_not_read_at_startup(watcher, monkeypatch, tmp_path):
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        pytest.skip("needs a user that permissions apply to")
+    locked = tmp_path / "locked"
+    (locked / "Season 01").mkdir(parents=True)
+    (locked / "Season 01" / "e01.mkv").write_bytes(b"media")
+    locked.chmod(0)
+    try:
+        admitted = _watch_and_record(monkeypatch, tmp_path)
+        time.sleep(TEST_POLL_SECONDS * 10)
+        assert not admitted
+    finally:
+        locked.chmod(0o755)
+    (locked / "e02.mkv").write_bytes(b"media")
+    # Neither the startup scan nor the watcher has seen what was in it, so all of it is reported.
+    expected = [str(locked / "Season 01" / "e01.mkv"), str(locked / "e02.mkv")]
+    _wait_for(lambda: len(admitted) == 2, timeout=TEST_SETTLE_SECONDS + 5)
+    assert sorted(admitted) == expected
+
+
+@pytest.mark.parametrize("failing", ["root", "subfolder"])
+@pytest.mark.parametrize("error", [FileNotFoundError(errno.ENOENT, "gone"), OSError(errno.ESTALE, "stale"),
+                                   RuntimeError("unexpected")], ids=["ENOENT", "ESTALE", "unexpected"])
+def test_folder_scanner_survives_a_failed_check(watcher, monkeypatch, tmp_path, failing, error):
+    season = tmp_path / "Show" / "Season 01"
+    season.mkdir(parents=True)
+    (season / "e01.mkv").write_bytes(b"media")
+    admitted = _watch_and_record(monkeypatch, tmp_path)
+    broken = str(tmp_path if failing == "root" else tmp_path / "Show")
+    failed = threading.Event()
+    list_folder = subgen._list_folder
+
+    def failing_list_folder(path):
+        if path == broken and not failed.is_set():
+            failed.set()
+            raise error
+        return list_folder(path)
+
+    monkeypatch.setattr(subgen, "_list_folder", failing_list_folder)
+    _wait_for(failed.is_set)
+    time.sleep(TEST_POLL_SECONDS * 4)
+
+    new = [season / "e02.mkv", tmp_path / "Show" / "extra.mkv", tmp_path / "film.mkv"]
+    for path in new:
+        path.write_bytes(b"media")
+    _wait_for(lambda: len(admitted) >= 3, timeout=TEST_SETTLE_SECONDS + 5)
+    time.sleep(TEST_SETTLE_SECONDS * 2)
+    assert sorted(admitted) == sorted(map(str, new))  # the episode from before the failure isn't
+
+
+def test_folder_scanner_survives_its_root_going_away_for_a_while(watcher, monkeypatch, tmp_path):
+    root, away = tmp_path / "library", tmp_path / "away"
+    (root / "Show").mkdir(parents=True)
+    (root / "Show" / "e01.mkv").write_bytes(b"media")
+    admitted = _watch_and_record(monkeypatch, root)
+    root.rename(away)
+    time.sleep(TEST_POLL_SECONDS * 10)
+    away.rename(root)
+
+    episode = root / "Show" / "e02.mkv"
+    episode.write_bytes(b"media")
+    _wait_for(lambda: admitted, timeout=TEST_SETTLE_SECONDS + 5)
+    time.sleep(TEST_SETTLE_SECONDS * 2)
+    assert admitted == [str(episode)]
+
+
+def test_folder_scanner_follows_another_link_when_the_scanned_one_is_removed(watcher, monkeypatch, tmp_path):
+    root, target = tmp_path / "library", tmp_path / "target"
+    root.mkdir()
+    target.mkdir()
+    links = {str(root / name) for name in ("one", "two")}
+    for link in links:
+        os.symlink(target, link)
+    admitted = _watch_and_record(monkeypatch, root)
+    (target / "e01.mkv").write_bytes(b"media")
+    _wait_for(lambda: admitted, timeout=TEST_SETTLE_SECONDS + 5)
+    time.sleep(TEST_SETTLE_SECONDS * 2)
+    assert len(admitted) == 1  # scanned through one of the links only
+
+    scanned = os.path.dirname(admitted[0])
+    (other,) = links - {scanned}
+    os.unlink(scanned)
+    time.sleep(TEST_POLL_SECONDS * 10)
+    (target / "e02.mkv").write_bytes(b"media")
+    _wait_for(lambda: os.path.join(other, "e02.mkv") in admitted, timeout=TEST_SETTLE_SECONDS + 5)
