@@ -125,7 +125,55 @@ Don't have the hardware to run Whisper yourself, or don't want another container
 * **Same Bazarr setup:** the same Whisper provider settings as Subgen, with your mermeow URL as the endpoint, so switching between the two is just changing that one field.
 * **Translate into any language:** Whisper only translates into English. With Bazarr's OpenAI-compatible translator (Settings → Providers → Translating), mermeow also translates subtitles into Spanish, German, Japanese, Korean and other languages: paste the same mermeow URL as the API base URL. It comes with any plan or one-time pack and is charged at 0.6 seconds of your time per line, about 6 minutes for a typical episode. In my tests it beat Google Translate, most clearly in Chinese, Japanese and Korean.
 
-mermeow only works through Bazarr (no Plex, Jellyfin, Emby or Tautulli webhooks). Only the audio Bazarr sends is uploaded, and it's deleted when the job finishes. Subgen itself stays free and open source, and running it on your own hardware is still the main way to use it.
+You can also [generate SRT or VTT in your browser](https://mermeow.com/transcribe).
+Select a local file and audio track, review the audio size and duration, then confirm the upload.
+For a backlog, enter the movie and episode totals from Bazarr's Wanted pages in the
+[manual calculator](https://mermeow.com/#library). Adjust runtimes and choose one-time or monthly.
+The quote includes volume bonuses. Enter the amount on GitHub Sponsors with the same GitHub account.
+No Bazarr API key is required.
+
+### Optional mermeow routing for self-hosted Subgen
+
+By default, transcription stays local. To allow paid cloud processing, create a dedicated provider URL
+in your [mermeow account](https://mermeow.com/account), preferably with its own hour limit. Store the
+URL privately and set these variables on the Subgen service. Restart after changing them.
+
+```yaml
+environment:
+  MERMEOW_MODE: fallback
+  MERMEOW_URL: ${MERMEOW_URL}
+  MERMEOW_MAX_HOURS_PER_MONTH: "20"
+  MERMEOW_QUEUE_THRESHOLD: "10"
+  MERMEOW_MAX_WAIT_MINUTES: "15"
+  MERMEOW_USAGE_DB: /models/mermeow-usage.sqlite3
+```
+
+Use a persistent, writable local volume for the database. The default path is under MODEL_PATH.
+Keep the URL out of source control and screenshots. Anyone with the URL can spend its hours.
+Only enable routing if you consent to sending audio for eligible files and API requests to mermeow.
+Restrict who can submit jobs. Subgen sends mono 16 kHz PCM with the task and language, using a generic filename.
+Local subtitle writing, naming and media server refresh still run on your machine.
+
+| MERMEOW_MODE | When Subgen uses mermeow |
+|---|---|
+| disabled | Never, even with a URL configured. This is the default. |
+| fallback | A local model load or inference raises an error. Silence and subtitle write errors do not trigger a paid request. |
+| overflow | At worker pickup, at least 10 other jobs are waiting, or this job waited 15 minutes. Set the wait to 0 to disable the timer. |
+| playback | Prioritize a newly queued playback item from Plex, Jellyfin, Emby or Tautulli. Enable playback processing in your webhook settings. Added items and future episodes stay local. |
+| cloud | Try hosted transcription first for file and ASR jobs. Local language detection, if enabled, still uses the local model. |
+
+Choose one mode. Routing uses the existing workers. It does not preempt running work or duplicate an
+already queued file. In cloud-first modes, unavailable service, insufficient credits or a local cap send
+the job to the local backend. Keep a working local backend installed. In fallback mode the original local
+error is reported if the cloud attempt fails too.
+
+The local cap defaults to 20 audio hours per UTC calendar month. Zero disables spending.
+Subgen reserves duration rounded up to whole seconds before sending. Failed and timed-out attempts still
+count toward this conservative local limit, even when the provider charges nothing. Identical audio, task
+and language are submitted at most once per month per ledger. A repeat uses local processing.
+The ledger keeps monthly audio fingerprints and seconds, without audio or URLs. Removing it resets local
+accounting. Separate installations have separate limits. Actual charges and remaining credit are shown
+in your mermeow account. A missing or unwritable ledger prevents cloud submission.
 
 ---
 
@@ -136,7 +184,8 @@ If you just want to plug Subgen into Bazarr and get going, here is the absolute 
 
 **1. Set your Environment Variables in Subgen:**
 * Pick the image for your hardware (see [Docker](#1-docker-recommended)) and give the container the GPU: `--gpus all` for NVIDIA, `--device /dev/dri` for Intel or AMD. whisper.cpp uses the GPU automatically. (`TRANSCRIBE_DEVICE=cuda` is only needed for faster-whisper.)
-* `WHISPER_MODEL`: Default is `medium`. `large-v3-turbo` is faster and more accurate on any GPU; its quantized version `large-v3-turbo-q5_0` needs about 1 GB of video memory. **Note:** `large-v3-turbo` only supports transcription. If you need translation (e.g. `TRANSCRIBE_OR_TRANSLATE=translate`), use `large-v3` instead.
+* `WHISPER_MODEL`: Default is `medium` (`medium-q8_0` in the `cpu` image). `large-v3-turbo` is faster and more accurate on any GPU; its quantized version `large-v3-turbo-q5_0` needs about 1 GB of video memory.
+* **On CPU, use a `q8_0` model.** CPUs run 8-bit math natively, so `q8_0` is faster than both the full 16-bit model and `q5_0` (which has to be unpacked first), and practically as accurate as the full model. On a 6-core i5-8600K, a 22-minute episode took 8m42s with `large-v3-turbo-q8_0`, 11m00s with `large-v3-turbo-q5_0` and 11m43s with `large-v3-turbo`; `small.en-q8_0` took 3m25s. `q5_0` is mainly worth it when GPU memory is tight. Older Intel iGPUs (UHD 6xx and earlier) are much slower than the CPU with Vulkan (21m19s for `large-v3-turbo` on that i5's UHD 630), but they leave the CPU almost idle, so the `vulkan` image can still be the better choice when the server's CPU is busy with other work and speed doesn't matter. The `cpu` image is faster when the cores are free. **Note:** `large-v3-turbo` only supports transcription. If you need translation (e.g. `TRANSCRIBE_OR_TRANSLATE=translate`), use `large-v3` instead.
 * `CONCURRENT_TRANSCRIPTIONS`: Default is `2`. Each concurrent job holds its own copy of the model with whisper.cpp; see [Speed, memory and concurrent transcriptions](#-speed-memory-and-concurrent-transcriptions).
 
 **2. Configure Bazarr:**
@@ -272,7 +321,7 @@ Create two separate Webhooks in Tautulli pointing to `http://<your-ip>:9000/taut
 | Variable | Default | Description |
 |---|---|---|
 | `TRANSCRIBE_DEVICE` | `cpu` | faster-whisper only (standalone installs): `cpu`, `gpu`, or `cuda`. whisper.cpp uses a GPU automatically; see `WHISPER_CPP_DEVICE`. |
-| `WHISPER_MODEL` | `medium` | Model to use: `tiny`, `base`, `small`, `medium`, `large-v3`, `distil-large-v3`, `large-v3-turbo`, quantized versions like `large-v3-turbo-q5_0`, etc. See [Choosing a model](#-choosing-a-model). **`large-v3-turbo` does not support translation** (fine-tuned on transcription only) — use `large-v3` if `TRANSCRIBE_OR_TRANSLATE=translate`. |
+| `WHISPER_MODEL` | `medium` (`medium-q8_0` in the `cpu` image) | Model to use: `tiny`, `base`, `small`, `medium`, `large-v3`, `distil-large-v3`, `large-v3-turbo`, quantized versions like `large-v3-turbo-q5_0`, etc. See [Choosing a model](#-choosing-a-model). **`large-v3-turbo` does not support translation** (fine-tuned on transcription only) — use `large-v3` if `TRANSCRIBE_OR_TRANSLATE=translate`. |
 | `CONCURRENT_TRANSCRIPTIONS` | `2` | Number of files to process in parallel. With whisper.cpp each one loads its own copy of the model, so memory grows with this number. See [Speed, memory and concurrent transcriptions](#-speed-memory-and-concurrent-transcriptions). |
 | `WHISPER_THREADS` | *auto* / `4` | CPU threads per transcription. whisper.cpp: unset means the CPU cores are shared between `CONCURRENT_TRANSCRIPTIONS` (between 4 and 16 each, never more than the machine has cores). faster-whisper: `4`. |
 | `COMPUTE_TYPE` | `auto` | faster-whisper only. Precision quantization mapping (e.g., `float16`, `int8`). See [CTranslate2 docs](https://github.com/OpenNMT/CTranslate2/blob/master/docs/quantization.md). With whisper.cpp, pick a quantized model instead (e.g. `large-v3-turbo-q5_0`). |
@@ -310,9 +359,9 @@ whisper.cpp runs on NVIDIA (CUDA), AMD and Intel GPUs including integrated graph
 | `WATCH_MODE` | `auto` | `auto` uses filesystem events only on known local filesystems (ext2/3/4, XFS, Btrfs, ZFS, F2FS, JFS, ReiserFS, bcachefs, tmpfs). It polls network shares, FUSE (including Unraid `/mnt/user`), Docker Desktop mounts, and unknown filesystems. A root with a non-local submount or a symlinked folder also polls, since events don't follow symlinks (a symlinked folder created after the watch starts isn't covered in `events` mode). It also polls a folder with too many subfolders for the inotify watch limit (over half of `fs.inotify.max_user_watches`, shared by all event-watched roots). If a tree grows past the limit while Subgen runs, Subgen switches it to polling and reports the files already in the folders that couldn't be watched; it goes back to events after a restart only if the limit allows. `events` forces the platform's native observer and `poll` always polls. Polling checks folders, not files: each check lists one folder and compares it with the last listing. A folder that just changed is checked again after a second; a quiet one waits longer each time, up to 30 seconds (longer on trees with more than 1,500 folders, to stay within 50 folder checks a second per tree). So polling doesn't see a file rewritten in place under the same name, or a file that grows again after it was queued; give a writer that pauses longer than `WATCH_SETTLE_SECONDS` a temporary name until it finishes. If the event watch fails to start, including when an inotify limit is reached, Subgen logs a warning and polls that folder. |
 | `WATCH_SETTLE_SECONDS` | `15` | How long a new or changed media file must stop growing before the watcher queues it; raise it for slow network shares. A file that the program writing it still has locked (Windows does this while it copies to a Samba share) waits another window. Invalid or non-positive values log a warning and use the default. |
 | `QUEUE_FILE` | `MODEL_PATH/subgen_queue.json` | Where queued file jobs (folder scans and Plex, Jellyfin, Emby and Tautulli webhooks) are saved, so they resume after a restart. Uploads from Bazarr aren't saved; Bazarr retries those itself. Set to an empty value to keep the queue in memory only. |
-| `PLEX_QUEUE_NEXT_EPISODE` | `False` | Auto-queues the *next* Plex episode when Subgen is triggered. |
-| `PLEX_QUEUE_SEASON` | `False` | Auto-queues the *entire remaining season* when Subgen is triggered. |
-| `PLEX_QUEUE_SERIES` | `False` | Auto-queues the *entire remaining series* when Subgen is triggered. |
+| `QUEUE_NEXT_EPISODE` | `False` | Auto-queues the *next* episode when Plex or Jellyfin triggers Subgen. Previously `PLEX_QUEUE_NEXT_EPISODE`, which still works. |
+| `QUEUE_SEASON` | `False` | Auto-queues the *entire remaining season* when Plex or Jellyfin triggers Subgen. Takes precedence over `QUEUE_SERIES`. Previously `PLEX_QUEUE_SEASON`, which still works. |
+| `QUEUE_SERIES` | `False` | Auto-queues the *entire remaining series* when Plex or Jellyfin triggers Subgen. Previously `PLEX_QUEUE_SERIES`, which still works. |
 | `WEBHOOK_URL_COMPLETED` | `''` | Sends a POST to the `WEBHOOK_URL_COMPLETED` URL with a JSON containing: <br><code>{<br>&nbsp;&nbsp;"event": "transcribed",<br>&nbsp;&nbsp;"file": "/absolute/path/to/video.mkv",<br>&nbsp;&nbsp;"subtitle": "/absolute/path/to/video.en.srt",<br>&nbsp;&nbsp;"language": "en"<br>}</code><br>It will not fire on skips, `/asr` or `/detect-language`. |
 
 ### ⏭️ Skip Logic & Audio Targeting
