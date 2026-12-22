@@ -32,8 +32,11 @@
     <WebUI>http://[IP]:[PORT:9000]/docs</WebUI>
     <TemplateURL>https://raw.githubusercontent.com/McCloudS/subgen/main/subgen.xml</TemplateURL>
     <Icon>https://raw.githubusercontent.com/McCloudS/subgen/main/icon.png</Icon>
-    <Date>2026-12-12</Date>
-    <Changes>Choose the NVIDIA, Intel/AMD (Vulkan) or CPU image when installing. Whisper Model is now a dropdown, with Custom Model File for your own GGML file; added a Media path; Plex and Jellyfin tokens are masked. Now uses whisper.cpp. Models are kept in /subgen/models. Removed TRANSCRIBE_DEVICE, COMPUTE_TYPE, WORD_LEVEL_HIGHLIGHT and CUSTOM_REGROUP (no longer used).</Changes>
+    <Date>2026-12-22</Date>
+    <Changes>### 2026-12-22
+- CPU image: default to medium-q8_0, and suggest a q8_0 model when picking the CPU image
+
+Choose the NVIDIA, Intel/AMD (Vulkan) or CPU image when installing. Whisper Model is now a dropdown, with Custom Model File for your own GGML file; added a Media path; Plex and Jellyfin tokens are masked. Now uses whisper.cpp. Models are kept in /subgen/models. Removed TRANSCRIBE_DEVICE, COMPUTE_TYPE, WORD_LEVEL_HIGHLIGHT and CUSTOM_REGROUP (no longer used).</Changes>
     <Config Name="Port: Webhook Port" Target="9000" Default="9000" Mode="tcp" Description="This is the port for the webhook" Type="Port" Display="always" Required="true" Mask="false"/>
     <Config Name="Path: Models" Target="/subgen/models" Default="/mnt/user/appdata/subgen/models" Mode="rw" Description="Where whisper.cpp models are downloaded and kept (one file per model, about 0.5 to 3 GB)." Type="Path" Display="always" Required="true" Mask="false"/>
     <Config Name="Path: Media" Target="/media" Default="/mnt/user/media" Mode="rw" Description="Your media library, mounted into the container at /media. Subgen reads video from here and writes the .srt subtitle files next to it, so keep it read/write. Add more Path mappings with Add another Path if your libraries live elsewhere, and use the container side paths (for example /media/tv) in TRANSCRIBE_FOLDERS and in Plex, Bazarr or Sonarr webhook path mapping." Type="Path" Display="always" Required="true" Mask="false"/>
