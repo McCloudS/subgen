@@ -241,9 +241,9 @@ skip_if_external_sub_exists = get_env_with_fallback('SKIP_IF_EXTERNAL_SUBTITLES_
 skip_if_target_subtitle_exists = get_env_with_fallback('SKIP_IF_TARGET_SUBTITLES_EXIST', 'SKIP_IF_TO_TRANSCRIBE_SUB_ALREADY_EXIST', True, convert_to_bool)
 skip_if_internal_sub_language = LanguageCode.from_string(get_env_with_fallback('SKIP_IF_INTERNAL_SUBTITLES_LANGUAGE', 'SKIPIFINTERNALSUBLANG', ''))
 ignore_forced_subtitles = convert_to_bool(os.getenv('IGNORE_FORCED_SUBTITLES', True))
-plex_queue_next_episode = convert_to_bool(os.getenv('PLEX_QUEUE_NEXT_EPISODE', False))
-plex_queue_season = convert_to_bool(os.getenv('PLEX_QUEUE_SEASON', False))
-plex_queue_series = convert_to_bool(os.getenv('PLEX_QUEUE_SERIES', False))
+queue_next_episode = get_env_with_fallback('QUEUE_NEXT_EPISODE', 'PLEX_QUEUE_NEXT_EPISODE', False, convert_to_bool)
+queue_season = get_env_with_fallback('QUEUE_SEASON', 'PLEX_QUEUE_SEASON', False, convert_to_bool)
+queue_series = get_env_with_fallback('QUEUE_SERIES', 'PLEX_QUEUE_SERIES', False, convert_to_bool)
 # Language and Skip Configuration - with backwards compatibility
 skip_subtitle_languages = ([LanguageCode.from_string(code) for code in get_env_with_fallback('SKIP_SUBTITLE_LANGUAGES', 'SKIP_LANG_CODES', '').split("|")]
         if get_env_with_fallback('SKIP_SUBTITLE_LANGUAGES', 'SKIP_LANG_CODES')
@@ -1305,7 +1305,7 @@ def receive_plex_webhook(
             
             # Note: refresh_plex_metadata is removed here; it is now handled by the worker thread.
 
-            if plex_queue_next_episode:
+            if queue_next_episode:
                 next_key = get_next_plex_episode(plex_json['Metadata']['ratingKey'], stay_in_season=False)
                 if next_key:
                     next_file = get_plex_file_name(next_key, plexserver, plextoken)
@@ -1317,9 +1317,9 @@ def receive_plex_webhook(
                         plex_token=plextoken
                     )
 
-            if plex_queue_series or plex_queue_season:
+            if queue_series or queue_season:
                 current_rating_key = plex_json['Metadata']['ratingKey']
-                stay_in_season = plex_queue_season # Determine if we're staying in the season or not
+                stay_in_season = queue_season # Determine if we're staying in the season or not
 
                 while current_rating_key is not None:
                     try:
@@ -1365,20 +1365,16 @@ def receive_jellyfin_webhook(
         logging.debug(f"itemid is: {ItemId}")
 
         if (NotificationType == "ItemAdded" and procaddedmedia) or (NotificationType == "PlaybackStart" and procmediaonplay):
-            fullpath = get_jellyfin_file_name(ItemId, jellyfinserver, jellyfintoken)
-            logging.debug(f"Full file path: {fullpath}")
-
-            # Queue item with Jellyfin metadata ID for delayed refresh
-            gen_subtitles_queue(
-                path_mapping(fullpath), 
-                transcribe_or_translate,
-                playback=NotificationType == "PlaybackStart",
-                jellyfin_item_id=ItemId,
-                jellyfin_server=jellyfinserver,
-                jellyfin_token=jellyfintoken
-            )
-            
-            # Note: refresh_jellyfin_metadata removed here; handled by worker.
+            for item_id, fullpath in get_jellyfin_webhook_files(ItemId, jellyfinserver, jellyfintoken):
+                logging.debug(f"Full file path: {fullpath}")
+                gen_subtitles_queue(
+                    path_mapping(fullpath),
+                    transcribe_or_translate,
+                    playback=NotificationType == "PlaybackStart" and item_id == ItemId,
+                    jellyfin_item_id=item_id,
+                    jellyfin_server=jellyfinserver,
+                    jellyfin_token=jellyfintoken
+                )
     else:
         return {
             "message": "This doesn't appear to be a properly configured Jellyfin webhook, please review the instructions again!"}
@@ -4421,31 +4417,49 @@ def refresh_jellyfin_metadata(itemid: str, server_ip: str, jellyfin_token: str) 
         raise Exception(f"Error refreshing metadata: {response.status_code}")
 
 
-def get_jellyfin_file_name(item_id: str, jellyfin_url: str, jellyfin_token: str) -> str:
-    """Gets the full path to a file from the Jellyfin server.
-    Args:
-        jellyfin_url: The URL of the Jellyfin server.
-        jellyfin_token: The Jellyfin token.
-        item_id: The ID of the item in the Jellyfin library.
-    Returns:
-        The full path to the file.
-    """
-
-    headers = {
-        "Authorization": f"MediaBrowser Token={jellyfin_token}",
-    }
-
-    # Cheap way to get the admin user id, and save it for later use.
+def get_jellyfin_item(item_id: str, jellyfin_url: str, headers: dict) -> tuple[dict, str]:
+    """Return a Jellyfin item and the ID of the admin user it was read as."""
     users = json.loads(requests.get(f"{jellyfin_url}/Users", headers=headers).content)
     jellyfin_admin = get_jellyfin_admin(users)
 
     response = requests.get(f"{jellyfin_url}/Users/{jellyfin_admin}/Items/{item_id}", headers=headers)
+    if response.status_code == 404:
+        # Jellyfin's current API only documents /Items/{itemId}.
+        response = requests.get(f"{jellyfin_url}/Items/{item_id}", headers=headers, params={"userId": jellyfin_admin})
 
     if response.status_code == 200:
-        file_name = json.loads(response.content)['Path']
-        return file_name
-    else:
-        raise Exception(f"Error: {response.status_code}")
+        return json.loads(response.content), jellyfin_admin
+    raise Exception(f"Error: {response.status_code}")
+
+def get_jellyfin_webhook_files(item_id: str, jellyfin_url: str, jellyfin_token: str):
+    """Yield (item ID, path) for the item, then for the later episodes the QUEUE_* settings ask for."""
+    headers = {"Authorization": f"MediaBrowser Token={jellyfin_token}"}
+    item, jellyfin_admin = get_jellyfin_item(item_id, jellyfin_url, headers)
+    yield item_id, item['Path']
+
+    if item.get('Type') != 'Episode' or not (queue_next_episode or queue_season or queue_series):
+        return
+
+    try:
+        response = requests.get(f"{jellyfin_url}/Shows/{item['SeriesId']}/Episodes", headers=headers,
+                                params={"userId": jellyfin_admin, "fields": "Path", "isMissing": "false"})
+        response.raise_for_status()
+        episodes = iter(response.json()['Items'])  # in aired order
+    except (requests.RequestException, KeyError) as e:
+        logging.warning(f"Failed to list Jellyfin episodes for {item_id}: {e}")
+        return
+
+    # The listing can hold another version of this episode, under that version's ID.
+    current_ids = {item_id, *(source['Id'] for source in item.get('MediaSources') or [])}
+    for episode in episodes:
+        if episode['Id'] in current_ids:
+            break
+
+    # What is left of the iterator comes after the current episode.
+    for position, episode in enumerate(episodes):
+        in_scope = episode.get('SeasonId') == item.get('SeasonId') if queue_season else queue_series
+        if (in_scope or (queue_next_episode and position == 0)) and episode.get('Path'):
+            yield episode['Id'], episode['Path']
 
 def get_jellyfin_admin(users):
     for user in users:
