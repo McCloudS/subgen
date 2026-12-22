@@ -137,7 +137,10 @@ jellyfintoken = get_env_with_fallback('JELLYFIN_TOKEN', 'JELLYFINTOKEN', 'token 
 jellyfinserver = get_env_with_fallback('JELLYFIN_SERVER', 'JELLYFINSERVER', 'http://192.168.1.111:8096')
 
 # Whisper Configuration
-whisper_model = os.getenv('WHISPER_MODEL', 'medium')
+# The CPU-only image defaults to the 8-bit medium model: on CPU it's faster than the 16-bit one (whisper.cpp
+# runs 8-bit math natively, 16-bit has to be converted) and practically as accurate, and it still translates.
+DEFAULT_WHISPER_MODEL = 'medium-q8_0' if os.getenv('GGML_BACKEND', '').lower() == 'cpu' else 'medium'
+whisper_model = os.getenv('WHISPER_MODEL', '').strip() or DEFAULT_WHISPER_MODEL
 _whisper_threads_env = os.getenv('WHISPER_THREADS', '').strip()
 # faster-whisper keeps its historical default of 4; whisper.cpp sizes itself (see whispercpp_threads()).
 whisper_threads = int(_whisper_threads_env) if _whisper_threads_env.isdigit() else 4

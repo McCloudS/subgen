@@ -556,3 +556,25 @@ class TestRealWhisperServer:
             subgen.stop_whisper_servers()
         assert server.language == cli.language == "en"
         assert server.segments == cli.segments
+
+
+@pytest.mark.parametrize("backend,model_env,expected", [
+    ("cpu", None, "medium-q8_0"),       # CPU-only image: 8-bit is faster on CPU and still translates
+    ("cuda", None, "medium"),
+    ("", None, "medium"),               # not in an image
+    ("cpu", "large-v3-turbo-q5_0", "large-v3-turbo-q5_0"),  # an explicit choice always wins
+    ("cpu", "", "medium-q8_0"),         # an empty WHISPER_MODEL means "not set"
+])
+def test_default_whisper_model(monkeypatch, backend, model_env, expected):
+    import importlib.util
+    monkeypatch.setenv("GGML_BACKEND", backend)
+    if model_env is None:
+        monkeypatch.delenv("WHISPER_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("WHISPER_MODEL", model_env)
+    src = open(subgen.__file__, encoding="utf-8").read()
+    start = src.index("DEFAULT_WHISPER_MODEL = ")
+    end = src.index("\n", src.index("whisper_model = ", start))
+    ns = {"os": os}
+    exec(src[start:end], ns)
+    assert ns["whisper_model"] == expected
