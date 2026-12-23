@@ -512,10 +512,8 @@ class DeduplicatedQueue(queue.PriorityQueue):
         return saved
 
     def is_idle(self):
-        # unfinished_tasks is raised by put() and lowered by task_done(), all under the queue
-        # mutex, so it also covers the instant between get() popping an item from the heap and
-        # registering it in _processing. Checking empty() and _processing alone misses that
-        # window and could schedule model cleanup while a popped job is about to run.
+        # unfinished_tasks only drops at task_done(), so it also covers a job that get() has
+        # popped but the worker hasn't registered in _processing yet.
         with self.mutex:
             return self.unfinished_tasks == 0
 
@@ -595,16 +593,16 @@ def transcription_worker():
             logging.error(f"Error processing task: {e}", exc_info=True)
         finally:
             if task:
-                task_queue.task_done()
                 task_queue.mark_done(task)
-                
+
                 # Now that the detect task is removed from processing, it's safe to queue the transcription
                 if next_task:
                     if task_queue.put(next_task):
                         logging.debug(f"Queued transcription for detected language: {next_task['path']}")
                     else:
                         logging.debug(f"Transcription already queued/processing for: {next_task['path']}")
-                        
+
+                task_queue.task_done()
                 delete_model()
 
 # Create worker threads
@@ -4179,17 +4177,13 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
     for file_name in listing.files:
         subtitle_name, ext = os.path.splitext(file_name)
 
-        # The subtitle must belong to this video: the exact stem, or the stem followed by a
-        # separator. A bare startswith() would let "episode2.eng.srt" count for "episode.mkv".
-        if subtitle_name == video_name:
-            remainder = ""
-        elif subtitle_name.startswith(video_name + "."):
-            remainder = subtitle_name[len(video_name) + 1:]
-        else:
+        # The subtitle must belong to this video: the exact stem, or the stem followed by a dot.
+        # A bare startswith() would let "episode2.eng.srt" count for "episode.mkv".
+        if subtitle_name != video_name and not subtitle_name.startswith(video_name + "."):
             continue
 
         # Extract parts after video filename
-        subtitle_parts = remainder.split(".") if remainder else []
+        subtitle_parts = subtitle_name[len(video_name):].lstrip(".").split(".")
 
         # Forced subtitles only cover a small portion of dialogue, so (as with
         # embedded forced tracks) they don't count as full coverage. Check the
@@ -5346,8 +5340,10 @@ def _probe_workers() -> int:
         logging.warning(f"Invalid PROBE_WORKERS={value!r}, using {default}")
         return default
 
-# How many files the prefetching walk may run ahead of the decision loop, per worker. Keeps the
-# probed-but-unused entries far below probe_cache.MEMO_SIZE so they are not evicted before use.
+# How many files the prefetching walk may run ahead of the decision loop, per worker, before it
+# reads the next directory. Keeps the probed-but-unused entries far below probe_cache.MEMO_SIZE so
+# they are not evicted before use. A directory is submitted whole, so a folder with more media
+# files than MEMO_SIZE can still evict some; those are probed again when the scan reaches them.
 _PROBE_LOOKAHEAD_PER_WORKER = 8
 
 def _walk_unskipped(path, onerror):
@@ -5407,9 +5403,10 @@ class _ProbePrefetchPool:
 def _walk_with_prefetch(path, onerror, workers):
     """Yields (root, files) like _walk_unskipped and, with workers > 1, probes files ahead.
 
-    Probes for up to workers * _PROBE_LOOKAHEAD_PER_WORKER media files are submitted to
-    _ProbePrefetchPool before the consumer reaches them, so the cache is warm when the decision
-    loop does. A failed probe is simply not cached and the decision loop re-probes it.
+    Directories are read ahead until probes for workers * _PROBE_LOOKAHEAD_PER_WORKER media
+    files have been submitted to _ProbePrefetchPool, so the cache is warm when the decision loop
+    gets there. Each directory is submitted whole, because nothing resumes prefetching inside it
+    once it is yielded. A failed probe is simply not cached and the decision loop re-probes it.
     """
     walker = _walk_unskipped(path, onerror)
     if workers <= 1:
@@ -5430,10 +5427,6 @@ def _walk_with_prefetch(path, onerror, workers):
                 root, files = item
                 submitted = 0
                 for file in files:
-                    # Cap the whole window here too: one huge directory must not submit every
-                    # file just because the check before the walk only saw a small `pending`.
-                    if ahead + submitted >= window:
-                        break
                     if has_video_extension(file) or has_audio_extension(file):
                         pool.submit(probe_cache.get_facts, path_mapping(os.path.join(root, file)), ffmpeg.probe,
                                     speculative=True)

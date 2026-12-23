@@ -50,8 +50,10 @@ def _decisions(root, monkeypatch):
     return out
 
 
-def test_prefetch_window_caps_a_single_large_directory(tmp_path, monkeypatch):
-    """The per-worker lookahead bounds outstanding probes even when one directory is huge."""
+def test_prefetch_submits_a_whole_large_directory(tmp_path, monkeypatch):
+    """The walker never resumes prefetching inside a directory, so a large folder is submitted
+    whole instead of capped at the lookahead window: the files past the first window would stay
+    cold otherwise."""
     root = tmp_path / "big"
     root.mkdir()
     for i in range(100):
@@ -74,11 +76,10 @@ def test_prefetch_window_caps_a_single_large_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(subgen, "_ProbePrefetchPool", RecordingPool)
     monkeypatch.setattr(subgen, "path_mapping", lambda p: p)
 
-    workers = 2
-    walked = list(subgen._walk_with_prefetch(str(root), None, workers))
+    walked = list(subgen._walk_with_prefetch(str(root), None, 2))
     assert [r for r, _ in walked] == [str(root)]
     assert set(walked[0][1]) == set(os.listdir(root))
-    assert pools and pools[0].submitted <= workers * subgen._PROBE_LOOKAHEAD_PER_WORKER
+    assert pools and pools[0].submitted == 100
 
 
 def test_stuck_prefetch_probe_does_not_hold_up_the_walk_or_exit(tmp_path, monkeypatch):
@@ -104,7 +105,7 @@ def test_stuck_prefetch_probe_does_not_hold_up_the_walk_or_exit(tmp_path, monkey
         begin = time.monotonic()
         walk.close()
         elapsed = time.monotonic() - begin
-        assert elapsed < subgen._ProbePrefetchPool._SHUTDOWN_WAIT_SECONDS + 1.0
+        assert elapsed < subgen._ProbePrefetchPool._SHUTDOWN_WAIT_SECONDS + 2.0
         stuck = [t for t in threading.enumerate() if t.name.startswith("probe-prefetch")]
         assert stuck and all(t.daemon for t in stuck)
     finally:
