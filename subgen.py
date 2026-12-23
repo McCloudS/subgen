@@ -47,6 +47,7 @@ import asyncio
 import ctypes
 import ctypes.util
 import errno
+import functools
 import gc
 import hashlib
 import heapq
@@ -2269,18 +2270,24 @@ _WCP_SPEAKER_DASH  = re.compile(r'^\s*-\s*')
 _DTW_MAX_TOKEN_MS = 400
 
 
-def _apply_dtw_times(tokens: list, prev: int = 0) -> int:
+def _apply_dtw_times(tokens: list, seg_start: int = 0, prev: int = 0) -> int:
     """Replace estimated token times with DTW ones where whisper.cpp gives them.
 
-    t_dtw is where a token ends, in hundredths of a second (-1: none). A token starts where the
-    previous one ended, but at most _DTW_MAX_TOKEN_MS earlier, so it never reaches back over a pause.
+    t_dtw is where the alignment moves on to the next token, in hundredths of a second (-1: none).
+    A token starts where the previous one ended, but at most _DTW_MAX_TOKEN_MS earlier, so it never
+    reaches back over a pause. For punctuation before a pause, t_dtw is often the end of the pause,
+    so it adds at most _DTW_MAX_TOKEN_MS to its word. No token is timed before its segment starts.
     prev is where the last token before these ended; returns the same for the next call."""
     for tok in tokens:
         t = tok.get('t_dtw', -1)
-        if t < 0 or _WCP_SPECIAL_TOKEN.match((tok.get('text') or '').strip()):
+        if t < 0:
             continue
-        end = max(prev, int(t) * 10)
-        tok['offsets'] = {'from': max(prev, end - _DTW_MAX_TOKEN_MS), 'to': end}
+        end = max(prev, seg_start, int(t) * 10)
+        if any(c.isalnum() for c in tok.get('text') or ''):
+            start = max(prev, seg_start, end - _DTW_MAX_TOKEN_MS)
+        else:
+            start, end = prev, min(end, prev + _DTW_MAX_TOKEN_MS)
+        tok['offsets'] = {'from': start, 'to': end}
         prev = end
     return prev
 
@@ -2305,7 +2312,7 @@ def _wcp_tokens_to_words(transcription: list) -> list:
                 words.append({'word': text, 'start': seg_start, 'end': seg_end})
             continue
 
-        dtw_end = _apply_dtw_times(tokens, dtw_end)
+        dtw_end = _apply_dtw_times(tokens, int(seg_start * 1000), dtw_end)
         force_new = True  # the first real token of a segment always starts a word
         for tok in tokens:
             raw = tok.get('text', '')
@@ -2444,13 +2451,18 @@ def whispercpp_threads() -> int:
     return max(min(4, cpus), min(16, cpus // max(1, concurrent_transcriptions)))
 
 
-_WCP_DTW_MODEL = re.compile(r'^ggml-(tiny|base|small|medium|large-v[123](?:-turbo)?)(\.en)?(?:-q\d_\w+)?\.bin$')
+_WCP_DTW_MODEL = re.compile(r'^ggml-((?:tiny|base|small|medium)(?:\.en)?|large-v[123]|large-v3-turbo)(?:-q\d_\w+)?\.bin$')
 
 
+@functools.lru_cache(maxsize=None)
 def _whispercpp_dtw_preset(model_path: str) -> str:
-    """whisper.cpp's --dtw preset for a model file, or '' when it has none (distilled and custom models)."""
+    """whisper.cpp's --dtw preset for a model file, or '' (with one warning) when it has none."""
     m = _WCP_DTW_MODEL.match(os.path.basename(model_path))
-    return m.group(1).replace('-', '.') + (m.group(2) or '') if m else ''
+    if not m:
+        logging.warning(f"WHISPER_CPP_DTW has no effect with {os.path.basename(model_path)}: "
+                        "whisper.cpp has no DTW preset for it, or the file isn't named ggml-<model>.bin")
+        return ''
+    return m.group(1).replace('-', '.')
 
 
 def _whispercpp_decode_args(model_path: str) -> list:
@@ -2948,7 +2960,15 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
                 logging.warning(f"{e}; transcribing {display_name} with whisper-cli instead")
         if data is None:
             logging.info(f"whisper.cpp: transcribing {display_name}")
-            _run_whispercpp(cmd, timeout=timeout)
+            try:
+                _run_whispercpp(cmd, timeout=timeout)
+            except RuntimeError as e:
+                # whisper.cpp's DTW aborts when a decoding window has under about 160 ms of audio
+                if '--dtw' not in cmd:
+                    raise
+                logging.warning(f"{e}; transcribing {display_name} without DTW timing")
+                i = cmd.index('--dtw')
+                _run_whispercpp(cmd[:i] + cmd[i + 2:], timeout=timeout)
             with open(json_path, encoding='utf-8') as f:
                 data = json.load(f)
 

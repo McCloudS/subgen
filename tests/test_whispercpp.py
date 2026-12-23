@@ -7,12 +7,16 @@ import io
 import json
 import logging
 import os
+import subprocess
 import wave
 from unittest.mock import MagicMock
 
 import pytest
 
 import subgen
+
+
+_REAL_RUN = subprocess.run  # tests replace subprocess.run
 
 
 def _fake_run_writing(json_payload, stderr="", returncode=0):
@@ -218,10 +222,40 @@ class TestDecodeArgs:
     @pytest.mark.parametrize("name,preset", [
         ("large-v3-turbo-q5_0", "large.v3.turbo"), ("large-v3-turbo", "large.v3.turbo"), ("large-v3-q5_0", "large.v3"),
         ("large-v2-q8_0", "large.v2"), ("medium-q8_0", "medium"), ("small.en-q5_1", "small.en"), ("tiny", "tiny"),
-        ("distil-large-v3.5", ""), ("my-finetune", ""),
+        ("distil-large-v3.5", ""), ("my-finetune", ""), ("large-v2-turbo", ""), ("large-v3.en", ""),
     ])
     def test_dtw_preset(self, name, preset):
         assert subgen._whispercpp_dtw_preset(f"/models/ggml-{name}.bin") == preset
+
+    def test_model_without_preset_warns_once(self, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
+        subgen._whispercpp_dtw_preset.cache_clear()
+        for _ in range(2):
+            assert subgen._whispercpp_decode_args("/models/my-finetune.bin") == []
+        assert caplog.text.count("WHISPER_CPP_DTW has no effect with my-finetune.bin") == 1
+
+    def test_settings_come_from_the_environment(self):
+        import sys
+        code = "import tests.conftest, subgen; print(subgen.whisper_cpp_dtw, subgen.whisper_cpp_suppress_non_speech)"
+        out = _REAL_RUN([sys.executable, "-c", code], capture_output=True, text=True, cwd=os.path.dirname(os.path.dirname(__file__)),
+                        env={**os.environ, "WHISPER_CPP_DTW": "True", "WHISPER_CPP_SUPPRESS_NON_SPEECH": "True"})
+        assert out.stdout.split()[-2:] == ["True", "True"], out.stderr
+
+    def test_dtw_abort_is_retried_without_dtw(self, wcp, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
+        monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: self.TURBO)
+        ok = _fake_run_writing({"result": {"language": "en"}, "transcription": []})
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if "--dtw" in cmd:
+                return subprocess.CompletedProcess(cmd, -6, "", "WHISPER_ASSERT: filter_width < a->ne[2]")
+            return ok(cmd, **kwargs)
+        monkeypatch.setattr(subgen.subprocess, "run", run)
+        assert subgen._transcribe_whispercpp(b"x", "transcribe", "en", "a.wav").language == "en"
+        assert len(calls) == 2 and "large.v3.turbo" not in calls[1]
+        assert "without DTW timing" in caplog.text
 
 
 class TestDtwTimes:
@@ -240,6 +274,17 @@ class TestDtwTimes:
             {"offsets": {"from": 1000, "to": 2000}, "text": " two", "tokens": [self._tok(" two", 1000, 2000, 120)]},
             {"offsets": {"from": 2000, "to": 3000}, "text": " three", "tokens": [self._tok(" three", 2000, 3000, 110)]}])
         assert all(a["end"] <= b["start"] for a, b in zip(words, words[1:]))
+        assert all(w["start"] <= w["end"] for w in words)
+
+    def test_punctuation_before_a_pause_does_not_hold_the_word(self):
+        words = subgen._wcp_tokens_to_words([{"offsets": {"from": 0, "to": 2600}, "text": " Americans.", "tokens": [
+            self._tok(" Americans", 1500, 2000, 196), self._tok(".", 2000, 2600, 836)]}])
+        assert [(w["word"], w["end"]) for w in words] == [("Americans.", 2.36)]
+
+    def test_word_is_not_timed_before_its_segment(self):
+        words = subgen._wcp_tokens_to_words([{"offsets": {"from": 17000, "to": 27000}, "text": " And so", "tokens": [
+            self._tok(" And", 17000, 17300, 1336), self._tok(" so", 17300, 17600, 1750)]}])
+        assert [w["start"] for w in words] == [17.0, 17.1]
 
     def test_without_dtw_keeps_the_estimated_times(self):
         words = subgen._wcp_tokens_to_words([{"offsets": {"from": 0, "to": 900}, "text": " Hallo",
@@ -527,6 +572,11 @@ class TestWhisperServer:
         assert reqs[0]["file_bytes"] == len(_wav())
         args = fake_server.starts()[0]
         assert args[args.index("--host") + 1] == "127.0.0.1" and args[args.index("-mc") + 1] == "0"
+
+    def test_decode_args_reach_the_server(self, fake_server, monkeypatch):
+        monkeypatch.setattr(subgen, "whisper_cpp_suppress_non_speech", True)
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        assert "-sns" in fake_server.starts()[0]
 
     def test_detects_language_with_server(self, fake_server):
         assert subgen.detect_language_whispercpp(_wav()) == "en"
