@@ -180,6 +180,8 @@ max_segment_secs = float(os.getenv('MAX_SEGMENT_SECS', '5.0'))
 vad_filter = convert_to_bool(os.getenv('VAD_FILTER', False))
 hallucination_filter = convert_to_bool(os.getenv('HALLUCINATION_FILTER', True))
 speech_check = convert_to_bool(os.getenv('SPEECH_CHECK', True))
+whisper_cpp_dtw = convert_to_bool(os.getenv('WHISPER_CPP_DTW', False))
+whisper_cpp_suppress_non_speech = convert_to_bool(os.getenv('WHISPER_CPP_SUPPRESS_NON_SPEECH', False))
 whisper_cpp_model = os.getenv('WHISPER_CPP_MODEL', '')
 whisper_cpp_repo = os.getenv('WHISPER_CPP_REPO', '')
 whisper_cli_path = os.getenv('WHISPER_CLI_PATH', 'whisper-cli')
@@ -2264,6 +2266,25 @@ _WCP_SPECIAL_TOKEN = re.compile(r'^\[.*\]$|^<\|.*\|>$')
 _WCP_SPEAKER_DASH  = re.compile(r'^\s*-\s*')
 
 
+_DTW_MAX_TOKEN_MS = 400
+
+
+def _apply_dtw_times(tokens: list, prev: int = 0) -> int:
+    """Replace estimated token times with DTW ones where whisper.cpp gives them.
+
+    t_dtw is where a token ends, in hundredths of a second (-1: none). A token starts where the
+    previous one ended, but at most _DTW_MAX_TOKEN_MS earlier, so it never reaches back over a pause.
+    prev is where the last token before these ended; returns the same for the next call."""
+    for tok in tokens:
+        t = tok.get('t_dtw', -1)
+        if t < 0 or _WCP_SPECIAL_TOKEN.match((tok.get('text') or '').strip()):
+            continue
+        end = max(prev, int(t) * 10)
+        tok['offsets'] = {'from': max(prev, end - _DTW_MAX_TOKEN_MS), 'to': end}
+        prev = end
+    return prev
+
+
 def _wcp_tokens_to_words(transcription: list) -> list:
     """Extract word-level dicts from whisper.cpp full-JSON transcription array.
 
@@ -2272,6 +2293,7 @@ def _wcp_tokens_to_words(transcription: list) -> list:
     We merge continuations into the previous word so split_segments() sees real words.
     """
     words = []
+    dtw_end = 0
     for seg in transcription:
         seg_start = seg.get('offsets', {}).get('from', 0) / 1000.0
         seg_end   = seg.get('offsets', {}).get('to',   0) / 1000.0
@@ -2283,6 +2305,7 @@ def _wcp_tokens_to_words(transcription: list) -> list:
                 words.append({'word': text, 'start': seg_start, 'end': seg_end})
             continue
 
+        dtw_end = _apply_dtw_times(tokens, dtw_end)
         force_new = True  # the first real token of a segment always starts a word
         for tok in tokens:
             raw = tok.get('text', '')
@@ -2421,6 +2444,22 @@ def whispercpp_threads() -> int:
     return max(min(4, cpus), min(16, cpus // max(1, concurrent_transcriptions)))
 
 
+_WCP_DTW_MODEL = re.compile(r'^ggml-(tiny|base|small|medium|large-v[123](?:-turbo)?)(\.en)?(?:-q\d_\w+)?\.bin$')
+
+
+def _whispercpp_dtw_preset(model_path: str) -> str:
+    """whisper.cpp's --dtw preset for a model file, or '' when it has none (distilled and custom models)."""
+    m = _WCP_DTW_MODEL.match(os.path.basename(model_path))
+    return m.group(1).replace('-', '.') + (m.group(2) or '') if m else ''
+
+
+def _whispercpp_decode_args(model_path: str) -> list:
+    """Options shared by whisper-cli and whisper-server. DTW doesn't work with flash attention."""
+    args = ['-sns'] if whisper_cpp_suppress_non_speech else []
+    preset = _whispercpp_dtw_preset(model_path) if whisper_cpp_dtw else ''
+    return args + (['--dtw', preset, '-nfa'] if preset else [])
+
+
 def _whispercpp_base_cmd(model_path: str, audio_path: str, output_prefix: str) -> list:
     cli = shutil.which(whisper_cli_path) or whisper_cli_path
     # -mc 0: don't feed previously decoded text back in as context. Same as
@@ -2428,7 +2467,7 @@ def _whispercpp_base_cmd(model_path: str, audio_path: str, output_prefix: str) -
     # falls into repetition loops (re-transcribing whole passages), which in testing on a
     # 22-minute episode raised WER from 7.5% to 10.6% and made it 25% slower.
     return [cli, '-m', model_path, '-f', audio_path, '-of', output_prefix,
-            '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_device_args()
+            '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_decode_args(model_path) + _whispercpp_device_args()
 
 
 def _log_whispercpp_device(stderr: str) -> None:
@@ -2543,6 +2582,8 @@ def _whisper_server_to_cli_json(data: dict) -> dict:
             w_start, w_end = w.get('start'), w.get('end')
             if w_start is not None and w_end is not None:
                 tok['offsets'] = {'from': int(round(w_start * 1000)), 'to': int(round(w_end * 1000))}
+            if w.get('t_dtw') is not None:
+                tok['t_dtw'] = w['t_dtw']
             tokens.append(tok)
         seg_start = seg.get('start')
         seg_end = seg.get('end')
@@ -2579,7 +2620,7 @@ class _WhisperServer:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         cmd = [_whisper_server_binary(), '-m', self.model_path, '--host', '127.0.0.1', '--port', str(port),
-               '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_device_args()
+               '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_decode_args(self.model_path) + _whispercpp_device_args()
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      errors='replace', start_new_session=True)
         threading.Thread(target=self._read_output, daemon=True, name='whisper-server-log').start()

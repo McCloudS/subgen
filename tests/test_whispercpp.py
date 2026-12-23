@@ -193,6 +193,65 @@ class TestTranscribeCommand:
             subgen._transcribe_whispercpp(b"RIFF", "transcribe", "en", "x.mkv")
 
 
+class TestDecodeArgs:
+    TURBO = "/models/ggml-large-v3-turbo-q5_0.bin"
+
+    def test_off_by_default(self):
+        assert subgen.whisper_cpp_dtw is False and subgen.whisper_cpp_suppress_non_speech is False
+        assert subgen._whispercpp_decode_args(self.TURBO) == []
+
+    def test_dtw_turns_flash_attention_off(self, monkeypatch):
+        monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
+        assert subgen._whispercpp_decode_args(self.TURBO) == ["--dtw", "large.v3.turbo", "-nfa"]
+
+    def test_suppress_non_speech(self, monkeypatch):
+        monkeypatch.setattr(subgen, "whisper_cpp_suppress_non_speech", True)
+        assert subgen._whispercpp_decode_args(self.TURBO) == ["-sns"]
+
+    def test_reaches_whisper_cli(self, wcp, monkeypatch):
+        monkeypatch.setattr(subgen, "whisper_cpp_suppress_non_speech", True)
+        run = _fake_run_writing({"result": {"language": "en"}, "transcription": []})
+        monkeypatch.setattr(subgen.subprocess, "run", run)
+        subgen._transcribe_whispercpp(b"x", "transcribe", "en", "a.wav")
+        assert "-sns" in run.calls[0]
+
+    @pytest.mark.parametrize("name,preset", [
+        ("large-v3-turbo-q5_0", "large.v3.turbo"), ("large-v3-turbo", "large.v3.turbo"), ("large-v3-q5_0", "large.v3"),
+        ("large-v2-q8_0", "large.v2"), ("medium-q8_0", "medium"), ("small.en-q5_1", "small.en"), ("tiny", "tiny"),
+        ("distil-large-v3.5", ""), ("my-finetune", ""),
+    ])
+    def test_dtw_preset(self, name, preset):
+        assert subgen._whispercpp_dtw_preset(f"/models/ggml-{name}.bin") == preset
+
+
+class TestDtwTimes:
+    @staticmethod
+    def _tok(text, start, end, dtw=-1):
+        return {"text": text, "offsets": {"from": start, "to": end}, "t_dtw": dtw, "p": 0.9}
+
+    def test_word_stretched_over_a_pause_starts_at_the_speech(self):
+        words = subgen._wcp_tokens_to_words([{"offsets": {"from": 0, "to": 5000}, "text": " Damn it.", "tokens": [
+            self._tok(" Damn", 0, 4800, 450), self._tok(" it", 4800, 4900, 470), self._tok(".", 4900, 5000, 480)]}])
+        assert [(w["word"], w["start"], w["end"]) for w in words] == [("Damn", 4.1, 4.5), ("it.", 4.5, 4.8)]
+
+    def test_words_never_overlap_across_segments(self):
+        words = subgen._wcp_tokens_to_words([
+            {"offsets": {"from": 0, "to": 1000}, "text": " One", "tokens": [self._tok(" One", 0, 1000, 100)]},
+            {"offsets": {"from": 1000, "to": 2000}, "text": " two", "tokens": [self._tok(" two", 1000, 2000, 120)]},
+            {"offsets": {"from": 2000, "to": 3000}, "text": " three", "tokens": [self._tok(" three", 2000, 3000, 110)]}])
+        assert all(a["end"] <= b["start"] for a, b in zip(words, words[1:]))
+
+    def test_without_dtw_keeps_the_estimated_times(self):
+        words = subgen._wcp_tokens_to_words([{"offsets": {"from": 0, "to": 900}, "text": " Hallo",
+                                              "tokens": [self._tok(" Hallo", 100, 900)]}])
+        assert (words[0]["start"], words[0]["end"]) == (0.1, 0.9)
+
+    def test_server_reply_keeps_dtw_times(self):
+        data = subgen._whisper_server_to_cli_json({"language": "english", "segments": [
+            {"text": " Hi", "start": 0.0, "end": 1.0, "words": [{"word": " Hi", "start": 0.0, "end": 1.0, "t_dtw": 90}]}]})
+        assert data["transcription"][0]["tokens"][0]["t_dtw"] == 90
+
+
 class TestDeviceLogging:
     def test_logs_gpu_once(self, wcp, caplog):
         stderr = "whisper_backend_init_gpu: using Vulkan0 backend\n"
