@@ -346,6 +346,7 @@ class H(BaseHTTPRequestHandler):
         fields["file_bytes"] = fields.pop("file")
         with open(log, "a") as f:
             f.write(json.dumps(fields) + "\n")
+        print("whisper_print_progress_callback: progress =  50%", flush=True)
         if os.environ.get("FAKE_SERVER_SLOW"):
             time.sleep(float(os.environ["FAKE_SERVER_SLOW"]))
         body = {"text": "", "language": "english"} if fields.get("detect_language") == "true" else REPLY
@@ -500,6 +501,21 @@ class TestWhisperServer:
         result = subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
         assert result.language == "de" and len(fake_server.cli.calls) == 1
         assert subgen._wcp_servers_count == 0 and subgen._wcp_servers_idle == []
+
+    def test_logs_progress_with_the_title(self, fake_server, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "docker_status", "Docker")
+        monkeypatch.setenv("FAKE_SERVER_SLOW", "0.5")  # time for the log thread to read the progress line
+        with caplog.at_level("INFO"):
+            subgen._transcribe_whispercpp(_wav(60.0), "transcribe", "", "Show - S01E01.mkv")
+        line = next(r.message for r in caplog.records if "50%" in r.message)
+        assert "Show - S01E01.mkv" in line and "30/60" in line
+        assert "-pp" in fake_server.starts()[0]
+        assert subgen._wcp_servers_idle[0].on_progress is None  # nothing left over for the next job
+
+    def test_language_detection_logs_no_progress(self, fake_server, caplog):
+        with caplog.at_level("INFO"):
+            subgen.detect_language_whispercpp(_wav())
+        assert not any("50%" in r.message for r in caplog.records)
 
     def test_idle_cleanup_stops_server(self, fake_server):
         subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
