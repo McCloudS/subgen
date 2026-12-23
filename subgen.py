@@ -2558,6 +2558,7 @@ def _whisper_server_to_cli_json(data: dict) -> dict:
             'transcription': transcription}
 
 
+_WCP_PROCESSING_RE = re.compile(r"processing '.*' \(\d+ samples, ([\d.]+) sec\)")
 _WCP_PROGRESS_RE = re.compile(r"whisper_print_progress_callback: progress = *(\d+)%")
 
 
@@ -2569,15 +2570,21 @@ class _WhisperServer:
         self.proc = None
         self.url = ''
         self.output = deque(maxlen=200)
-        self.on_progress = None  # called with the percentage done of the running job
+        self.title = None  # log progress under this name; None: don't log it
 
     def _read_output(self):
+        progress, duration = None, 0.0
         for line in self.proc.stdout:
             line = line.rstrip()
-            on_progress = self.on_progress
-            progress = _WCP_PROGRESS_RE.search(line) if on_progress else None
-            if progress:
-                on_progress(int(progress.group(1)))
+            started = _WCP_PROCESSING_RE.search(line)
+            if started:
+                progress, duration = ProgressHandler(self.title) if self.title else None, float(started.group(1))
+            percent = _WCP_PROGRESS_RE.search(line) if progress else None
+            if percent:
+                try:
+                    progress(duration * min(int(percent.group(1)), 100) / 100, duration)
+                except Exception as e:  # this thread must keep reading, or the server blocks on a full pipe
+                    logging.debug(f"Could not log progress: {e}")
                 continue
             self.output.append(line)
             logging.debug(f"whisper-server: {line}")
@@ -2706,7 +2713,7 @@ def stop_whisper_servers() -> int:
 _wcp_server_missing_logged = False
 
 
-def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int, on_progress=None):
+def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int, title: str = None):
     """Run one request on a whisper-server; None if no server is available (use whisper-cli)."""
     global _wcp_server_missing_logged
     if not whisper_cpp_server:
@@ -2720,11 +2727,10 @@ def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int, on_pro
     server = _checkout_whisper_server(model_path)
     if server is None:
         return None
-    server.on_progress = on_progress
+    server.title = title
     try:
         return server.inference(wav_bytes, dict(fields), timeout)
     finally:
-        server.on_progress = None
         _return_whisper_server(server)
 
 
@@ -2908,9 +2914,7 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
             if task == 'translate':
                 fields['translate'] = 'true'
             try:
-                progress, duration = ProgressHandler(display_name), _wav_duration(audio_bytes)
-                server_json = _whisper_server_request(
-                    audio_bytes, fields, timeout, lambda pct: progress(duration * pct / 100, duration))
+                server_json = _whisper_server_request(audio_bytes, fields, timeout, display_name)
                 if server_json is not None:
                     logging.info(f"whisper.cpp: transcribed {display_name} with whisper-server")
                     data = _whisper_server_to_cli_json(server_json)
