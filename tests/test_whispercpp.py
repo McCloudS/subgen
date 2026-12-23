@@ -197,27 +197,24 @@ class TestTranscribeCommand:
             subgen._transcribe_whispercpp(b"RIFF", "transcribe", "en", "x.mkv")
 
 
-class TestDecodeArgs:
+class TestDtwArgs:
     TURBO = "/models/ggml-large-v3-turbo-q5_0.bin"
 
     def test_off_by_default(self):
-        assert subgen.whisper_cpp_dtw is False and subgen.whisper_cpp_suppress_non_speech is False
-        assert subgen._whispercpp_decode_args(self.TURBO) == []
+        assert subgen.whisper_cpp_dtw is False
+        assert subgen._whispercpp_dtw_args(self.TURBO) == []
 
     def test_dtw_turns_flash_attention_off(self, monkeypatch):
         monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
-        assert subgen._whispercpp_decode_args(self.TURBO) == ["--dtw", "large.v3.turbo", "-nfa"]
-
-    def test_suppress_non_speech(self, monkeypatch):
-        monkeypatch.setattr(subgen, "whisper_cpp_suppress_non_speech", True)
-        assert subgen._whispercpp_decode_args(self.TURBO) == ["-sns"]
+        assert subgen._whispercpp_dtw_args(self.TURBO) == ["--dtw", "large.v3.turbo", "-nfa"]
 
     def test_reaches_whisper_cli(self, wcp, monkeypatch):
-        monkeypatch.setattr(subgen, "whisper_cpp_suppress_non_speech", True)
+        monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
+        monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: self.TURBO)
         run = _fake_run_writing({"result": {"language": "en"}, "transcription": []})
         monkeypatch.setattr(subgen.subprocess, "run", run)
         subgen._transcribe_whispercpp(b"x", "transcribe", "en", "a.wav")
-        assert "-sns" in run.calls[0]
+        assert "--dtw" in run.calls[0]
 
     @pytest.mark.parametrize("name,preset", [
         ("large-v3-turbo-q5_0", "large.v3.turbo"), ("large-v3-turbo", "large.v3.turbo"), ("large-v3-q5_0", "large.v3"),
@@ -231,15 +228,15 @@ class TestDecodeArgs:
         monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
         subgen._whispercpp_dtw_preset.cache_clear()
         for _ in range(2):
-            assert subgen._whispercpp_decode_args("/models/my-finetune.bin") == []
+            assert subgen._whispercpp_dtw_args("/models/my-finetune.bin") == []
         assert caplog.text.count("WHISPER_CPP_DTW has no effect with my-finetune.bin") == 1
 
-    def test_settings_come_from_the_environment(self):
+    def test_setting_comes_from_the_environment(self):
         import sys
-        code = "import tests.conftest, subgen; print(subgen.whisper_cpp_dtw, subgen.whisper_cpp_suppress_non_speech)"
+        code = "import tests.conftest, subgen; print(subgen.whisper_cpp_dtw)"
         out = _REAL_RUN([sys.executable, "-c", code], capture_output=True, text=True, cwd=os.path.dirname(os.path.dirname(__file__)),
-                        env={**os.environ, "WHISPER_CPP_DTW": "True", "WHISPER_CPP_SUPPRESS_NON_SPEECH": "True"})
-        assert out.stdout.split()[-2:] == ["True", "True"], out.stderr
+                        env={**os.environ, "WHISPER_CPP_DTW": "True"})
+        assert out.stdout.split()[-1:] == ["True"], out.stderr
 
     def test_dtw_abort_is_retried_without_dtw(self, wcp, monkeypatch, caplog):
         monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
@@ -573,10 +570,10 @@ class TestWhisperServer:
         args = fake_server.starts()[0]
         assert args[args.index("--host") + 1] == "127.0.0.1" and args[args.index("-mc") + 1] == "0"
 
-    def test_decode_args_reach_the_server(self, fake_server, monkeypatch):
-        monkeypatch.setattr(subgen, "whisper_cpp_suppress_non_speech", True)
+    def test_dtw_args_reach_the_server(self, fake_server, monkeypatch):
+        monkeypatch.setattr(subgen, "_whispercpp_dtw_args", lambda model_path: ["--dtw", "tiny", "-nfa"])
         subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
-        assert "-sns" in fake_server.starts()[0]
+        assert "--dtw" in fake_server.starts()[0]
 
     def test_detects_language_with_server(self, fake_server):
         assert subgen.detect_language_whispercpp(_wav()) == "en"

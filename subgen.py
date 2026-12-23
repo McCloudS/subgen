@@ -182,7 +182,6 @@ vad_filter = convert_to_bool(os.getenv('VAD_FILTER', False))
 hallucination_filter = convert_to_bool(os.getenv('HALLUCINATION_FILTER', True))
 speech_check = convert_to_bool(os.getenv('SPEECH_CHECK', True))
 whisper_cpp_dtw = convert_to_bool(os.getenv('WHISPER_CPP_DTW', False))
-whisper_cpp_suppress_non_speech = convert_to_bool(os.getenv('WHISPER_CPP_SUPPRESS_NON_SPEECH', False))
 whisper_cpp_model = os.getenv('WHISPER_CPP_MODEL', '')
 whisper_cpp_repo = os.getenv('WHISPER_CPP_REPO', '')
 whisper_cli_path = os.getenv('WHISPER_CLI_PATH', 'whisper-cli')
@@ -2465,11 +2464,10 @@ def _whispercpp_dtw_preset(model_path: str) -> str:
     return m.group(1).replace('-', '.')
 
 
-def _whispercpp_decode_args(model_path: str) -> list:
-    """Options shared by whisper-cli and whisper-server. DTW doesn't work with flash attention."""
-    args = ['-sns'] if whisper_cpp_suppress_non_speech else []
+def _whispercpp_dtw_args(model_path: str) -> list:
+    """Options for whisper-cli and whisper-server. DTW doesn't work with flash attention."""
     preset = _whispercpp_dtw_preset(model_path) if whisper_cpp_dtw else ''
-    return args + (['--dtw', preset, '-nfa'] if preset else [])
+    return ['--dtw', preset, '-nfa'] if preset else []
 
 
 def _whispercpp_base_cmd(model_path: str, audio_path: str, output_prefix: str) -> list:
@@ -2479,7 +2477,7 @@ def _whispercpp_base_cmd(model_path: str, audio_path: str, output_prefix: str) -
     # falls into repetition loops (re-transcribing whole passages), which in testing on a
     # 22-minute episode raised WER from 7.5% to 10.6% and made it 25% slower.
     return [cli, '-m', model_path, '-f', audio_path, '-of', output_prefix,
-            '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_decode_args(model_path) + _whispercpp_device_args()
+            '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_dtw_args(model_path) + _whispercpp_device_args()
 
 
 def _log_whispercpp_device(stderr: str) -> None:
@@ -2632,7 +2630,7 @@ class _WhisperServer:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         cmd = [_whisper_server_binary(), '-m', self.model_path, '--host', '127.0.0.1', '--port', str(port),
-               '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_decode_args(self.model_path) + _whispercpp_device_args()
+               '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_dtw_args(self.model_path) + _whispercpp_device_args()
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      errors='replace', start_new_session=True)
         threading.Thread(target=self._read_output, daemon=True, name='whisper-server-log').start()
