@@ -346,6 +346,9 @@ class H(BaseHTTPRequestHandler):
         fields["file_bytes"] = fields.pop("file")
         with open(log, "a") as f:
             f.write(json.dumps(fields) + "\n")
+        if fields.get("detect_language") != "true":
+            print("operator(): processing 'audio.wav' (960000 samples, 60.0 sec), 4 threads, 1 processors, lang = en ...", flush=True)
+            print("whisper_print_progress_callback: progress =  50%", flush=True)
         if os.environ.get("FAKE_SERVER_SLOW"):
             time.sleep(float(os.environ["FAKE_SERVER_SLOW"]))
         body = {"text": "", "language": "english"} if fields.get("detect_language") == "true" else REPLY
@@ -500,6 +503,46 @@ class TestWhisperServer:
         result = subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
         assert result.language == "de" and len(fake_server.cli.calls) == 1
         assert subgen._wcp_servers_count == 0 and subgen._wcp_servers_idle == []
+
+    @pytest.fixture
+    def progress_lines(self, fake_server, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "docker_status", "Docker")
+        monkeypatch.setenv("FAKE_SERVER_SLOW", "0.5")  # time for the log thread to read the progress line
+        caplog.set_level("DEBUG")
+        return lambda: [r.message for r in caplog.records if "%" in r.message and "Jobs:" in r.message]
+
+    def test_logs_progress_with_the_title(self, fake_server, progress_lines):
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "Show - S01E01.mkv")
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "Show - S01E02.mkv")  # same server
+        assert "-pp" in fake_server.starts()[0] and len(fake_server.starts()) == 1
+        first, second = progress_lines()
+        assert "S01E01" in first and "S01E02" in second
+        assert " 50% " in first and "30/60 " in first
+
+    def test_progress_does_not_need_a_wav_header(self, fake_server, progress_lines):
+        subgen._transcribe_whispercpp(b"ID3 an mp3 upload", "transcribe", "", "a.mp3")  # the length comes from whisper-server
+        assert " 50% " in progress_lines()[0] and "30/60 " in progress_lines()[0]
+
+    def test_language_detection_logs_no_progress(self, fake_server, progress_lines):
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        subgen.detect_language_whispercpp(_wav())
+        assert len(progress_lines()) == 1
+
+    def test_failing_progress_does_not_stop_the_log_thread(self, fake_server, progress_lines, monkeypatch):
+        monkeypatch.setattr(subgen.ProgressHandler, "__call__", MagicMock(side_effect=ValueError("boom")))
+        for name in ("a.wav", "b.wav"):
+            assert subgen._transcribe_whispercpp(_wav(), "transcribe", "", name).language == "en"
+        assert subgen.ProgressHandler.__call__.call_count == 2  # still reading after the first failure
+
+    def test_progress_never_exceeds_100_percent(self, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "docker_status", "Docker")
+        caplog.set_level("INFO")
+        server = subgen._WhisperServer("m.bin")
+        server.title = "a.wav"
+        server.proc = MagicMock(stdout=["processing 'audio.wav' (3200000 samples, 200.0 sec), 4 threads\n",
+                                        "whisper_print_progress_callback: progress = 105%\n"])
+        server._read_output()
+        assert "100% |   200/200" in caplog.text
 
     def test_idle_cleanup_stops_server(self, fake_server):
         subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")

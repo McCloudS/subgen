@@ -2559,6 +2559,10 @@ def _whisper_server_to_cli_json(data: dict) -> dict:
             'transcription': transcription}
 
 
+_WCP_PROCESSING_RE = re.compile(r"processing '.*' \(\d+ samples, ([\d.]+) sec\)")
+_WCP_PROGRESS_RE = re.compile(r"whisper_print_progress_callback: progress = *(\d+)%")
+
+
 class _WhisperServer:
     """One whisper-server process with one model loaded, bound to localhost on a free port."""
 
@@ -2567,10 +2571,22 @@ class _WhisperServer:
         self.proc = None
         self.url = ''
         self.output = deque(maxlen=200)
+        self.title = None  # log progress under this name; None: don't log it
 
     def _read_output(self):
+        progress, duration = None, 0.0
         for line in self.proc.stdout:
             line = line.rstrip()
+            started = _WCP_PROCESSING_RE.search(line)
+            if started:
+                progress, duration = ProgressHandler(self.title) if self.title else None, float(started.group(1))
+            percent = _WCP_PROGRESS_RE.search(line) if progress else None
+            if percent:
+                try:
+                    progress(duration * min(int(percent.group(1)), 100) / 100, duration)
+                except Exception as e:  # this thread must keep reading, or the server blocks on a full pipe
+                    logging.debug(f"Could not log progress: {e}")
+                continue
             self.output.append(line)
             logging.debug(f"whisper-server: {line}")
 
@@ -2580,7 +2596,7 @@ class _WhisperServer:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         cmd = [_whisper_server_binary(), '-m', self.model_path, '--host', '127.0.0.1', '--port', str(port),
-               '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_device_args()
+               '-t', str(whispercpp_threads()), '-mc', '0', '-pp'] + _whispercpp_device_args()
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      errors='replace', start_new_session=True)
         threading.Thread(target=self._read_output, daemon=True, name='whisper-server-log').start()
@@ -2698,7 +2714,7 @@ def stop_whisper_servers() -> int:
 _wcp_server_missing_logged = False
 
 
-def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int):
+def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int, title: str = None):
     """Run one request on a whisper-server; None if no server is available (use whisper-cli)."""
     global _wcp_server_missing_logged
     if not whisper_cpp_server:
@@ -2712,6 +2728,7 @@ def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int):
     server = _checkout_whisper_server(model_path)
     if server is None:
         return None
+    server.title = title
     try:
         return server.inference(wav_bytes, dict(fields), timeout)
     finally:
@@ -2901,7 +2918,7 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
             if task == 'translate':
                 fields['translate'] = 'true'
             try:
-                server_json = _whisper_server_request(audio_bytes, fields, timeout)
+                server_json = _whisper_server_request(audio_bytes, fields, timeout, display_name)
                 if server_json is not None:
                     logging.info(f"whisper.cpp: transcribed {display_name} with whisper-server")
                     data = _whisper_server_to_cli_json(server_json)
