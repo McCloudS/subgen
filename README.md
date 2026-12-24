@@ -399,6 +399,7 @@ touch "/tv/Some Show/Season 1/.subgen_skip"  # skips just that season
 | Variable | Default | Description |
 |---|---|---|
 | `TRANSCRIBE_OR_TRANSLATE` | `transcribe` | `transcribe` (matches input language) or `translate` (outputs English). |
+| `ALLOW_TRANSLATION` | `True` | Set to `False` to never translate, whatever the model and wherever the request comes from. `TRANSCRIBE_OR_TRANSLATE` only covers webhooks and folder scans; Bazarr asks for a translation by itself when you want English subtitles and the audio is in another language. Refused requests return an error. English audio is still transcribed. |
 | `SUBTITLE_LANGUAGE_NAME` | *(detected language)* | Language code to put in the subtitle file name instead of the detected one (e.g. `en`). Many people set `aa` so subgen's file floats to the top of Plex's list. |
 | `SUBTITLE_LANGUAGE_NAMING_TYPE`| `ISO_639_2_B` | Format to name files (`ISO_639_1`, `ISO_639_2_T`, `NAME`, `NATIVE`). |
 | `LRC_FOR_AUDIO_FILES` | `True` | Generates `.lrc` instead of `.srt` if processing pure audio files (e.g., mp3, flac). |

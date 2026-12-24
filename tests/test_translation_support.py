@@ -1,4 +1,4 @@
-"""Models that can't translate (turbo, distil) refuse to, instead of returning text in the spoken language (#237, #296)."""
+"""Translations are refused when the model can't do them (turbo, distil; #237, #296) or when ALLOW_TRANSLATION is off."""
 import os
 import sys
 from unittest.mock import MagicMock
@@ -24,34 +24,34 @@ def model(monkeypatch):
 def test_refuses_foreign_audio(model, name, backend):
     model(name, backend=backend)
     with pytest.raises(RuntimeError, match=f"{name} can't translate 'ja' audio"):
-        subgen._check_translation("translate", "ja")
+        subgen._check_model_can_translate("translate", "ja")
 
 
 @pytest.mark.parametrize("name", ["large-v3", "large-v3-q5_0", "medium-q8_0", "small"])
 def test_other_models_translate(model, name):
     model(name)
-    subgen._check_translation("translate", "ja")
+    subgen._check_model_can_translate("translate", "ja")
 
 
 def test_transcription_and_english_audio_are_unaffected(model):
     model("large-v3-turbo")
-    subgen._check_translation("transcribe", "ja")
-    subgen._check_translation("translate", "en")
+    subgen._check_model_can_translate("transcribe", "ja")
+    subgen._check_model_can_translate("translate", "en")
 
 
 @pytest.mark.parametrize("language", ["", None])
 def test_unknown_language_only_warns(model, caplog, language):
     model("large-v3-turbo")
-    subgen._check_translation("translate", language)
+    subgen._check_model_can_translate("translate", language)
     assert "can't translate" in caplog.text
 
 
 def test_custom_model_file_counts(model):
     model("medium", path="/models/ggml-large-v3-turbo-q5_0.bin")
     with pytest.raises(RuntimeError):
-        subgen._check_translation("translate", "ja")
+        subgen._check_model_can_translate("translate", "ja")
     model("large-v3-turbo", path="/turbo/ggml-large-v3.bin")  # only the file name matters
-    subgen._check_translation("translate", "ja")
+    subgen._check_model_can_translate("translate", "ja")
 
 
 def _asr(monkeypatch, task="translate"):
@@ -99,3 +99,40 @@ def test_folder_and_webhook_jobs_are_refused_too(model, monkeypatch, caplog):
     subgen.gen_subtitles("/media/show.mkv", "translate", subgen.LanguageCode.JAPANESE)
     transcribe.assert_not_called()
     assert "can't translate 'ja' audio" in caplog.text
+
+
+def test_translation_is_allowed_by_default():
+    assert subgen.allow_translation is True
+
+
+@pytest.mark.parametrize("language", ["ja", "", None])
+def test_turned_off_refuses_with_any_model(model, monkeypatch, language):
+    model("large-v3")
+    monkeypatch.setattr(subgen, "allow_translation", False)
+    with pytest.raises(RuntimeError, match="ALLOW_TRANSLATION=False"):
+        subgen._check_translation_allowed("translate", language)
+    subgen._check_translation_allowed("translate", "en")
+    subgen._check_translation_allowed("transcribe", language)
+
+
+def test_turned_off_applies_to_the_cloud_too(model, monkeypatch):
+    model("large-v3")
+    cloud = MagicMock()
+    monkeypatch.setattr(subgen, "allow_translation", False)
+    monkeypatch.setattr(subgen, "_mermeow_mode", lambda: "cloud")
+    monkeypatch.setattr(subgen, "_mermeow_request", cloud)
+    result, transcribe, _ = _asr(monkeypatch)
+    assert "ALLOW_TRANSLATION=False" in result.error
+    cloud.assert_not_called()
+    transcribe.assert_not_called()
+
+
+def test_turned_off_stops_folder_and_webhook_jobs_before_extracting_audio(model, monkeypatch, caplog):
+    model("large-v3")
+    extract = MagicMock()
+    monkeypatch.setattr(subgen, "allow_translation", False)
+    monkeypatch.setattr(subgen, "handle_multiple_audio_tracks", extract)
+    monkeypatch.setattr(subgen, "delete_model", MagicMock())
+    subgen.gen_subtitles("/media/show.mkv", "translate", subgen.LanguageCode.JAPANESE)
+    extract.assert_not_called()
+    assert "ALLOW_TRANSLATION=False" in caplog.text
