@@ -141,3 +141,28 @@ def test_path_detection_clip_is_downmixed_to_mono(monkeypatch):
     monkeypatch.setattr(subgen, "_media_duration", lambda p: 3600.0)
     subgen.extract_audio_segment_to_memory("/media/show.mkv", 0, 30)
     assert seen.get("ac") == 1 and seen.get("ar") == 16000
+
+
+class TestWavDuration:
+    @staticmethod
+    def _wav(seconds, channels=1):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * channels * 16000 * seconds)
+        return buf.getvalue()
+
+    @pytest.mark.parametrize("channels", [1, 2])
+    def test_reads_the_header(self, channels):
+        assert subgen._wav_duration(self._wav(10, channels)) == 10.0
+
+    def test_streamed_by_ffmpeg(self):
+        """ffmpeg writes 0xFFFFFFFF as the sizes when the output is a pipe; that read as 37 hours."""
+        wav = bytearray(self._wav(10))
+        wav[4:8] = wav[40:44] = b"\xff" * 4
+        assert abs(subgen._wav_duration(bytes(wav)) - 10.0) < 0.01
+
+    def test_not_a_wav(self):
+        assert subgen._wav_duration(b"ID3 mp3") == 0.0

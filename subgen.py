@@ -2822,7 +2822,10 @@ _SILENCE_RMS = 10 ** (-55 / 20)  # -55 dBFS: far below any dialogue, above digit
 def _wav_duration(audio_bytes: bytes) -> float:
     try:
         with wave.open(io.BytesIO(audio_bytes)) as wf:
-            return wf.getnframes() / float(wf.getframerate())
+            # ffmpeg can't fill in the sizes in the header when it writes to a pipe, so don't trust them
+            # beyond the audio that is there
+            frames = min(wf.getnframes(), len(audio_bytes) // (wf.getnchannels() * wf.getsampwidth()))
+            return frames / float(wf.getframerate())
     except Exception:
         return 0.0
 
