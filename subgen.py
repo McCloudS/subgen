@@ -169,6 +169,10 @@ skip_startup_scan = convert_to_bool(os.getenv('SKIP_STARTUP_SCAN', False))
 queue_file = os.getenv('QUEUE_FILE', os.path.join(model_location, 'subgen_queue.json'))
 transcribe_folders = os.getenv('TRANSCRIBE_FOLDERS', '')
 transcribe_or_translate = os.getenv('TRANSCRIBE_OR_TRANSLATE', 'transcribe').lower()
+# transcribe_only also refuses translations that a request asks for; everywhere else it means transcribe
+allow_translation = transcribe_or_translate != 'transcribe_only'
+if not allow_translation:
+    transcribe_or_translate = 'transcribe'
 clear_vram_on_complete = convert_to_bool(os.getenv('CLEAR_VRAM_ON_COMPLETE', True))
 compute_type = os.getenv('COMPUTE_TYPE', 'auto')
 append = convert_to_bool(os.getenv('APPEND', False))
@@ -1867,6 +1871,31 @@ def _route_transcription(local, audio, task, language, job):
     return result if result is not None else local()
 
 
+_NO_TRANSLATION_MODEL = re.compile(r'turbo|distil', re.IGNORECASE)
+
+
+def _check_translation_allowed(task: str, language: str) -> None:
+    """Raise when TRANSCRIBE_OR_TRANSLATE=transcribe_only and this job would translate. English audio needs no translation."""
+    if task == 'translate' and not allow_translation and (language or '').lower() != 'en':
+        raise RuntimeError(f"translation is turned off (TRANSCRIBE_OR_TRANSLATE=transcribe_only); not translating '{language or 'unknown'}' audio")
+
+
+def _check_model_can_translate(task: str, language: str) -> None:
+    """Raise when the model can't translate this audio to English.
+
+    Turbo and distilled models were trained on transcription only and ignore the translate task: they
+    return text in the spoken language, or fragments of both. English audio needs no translation, and
+    when the language isn't known yet, it may turn out to be English."""
+    if task != 'translate' or (language or '').lower() == 'en':
+        return
+    name = os.path.basename(whisper_cpp_model) if transcribe_backend == 'whispercpp' and whisper_cpp_model else whisper_model
+    if not _NO_TRANSLATION_MODEL.search(name):
+        return
+    if language:
+        raise RuntimeError(f"{name} can't translate '{language}' audio to English; use a model that can, such as large-v3 or medium")
+    logging.warning(f"{name} can't translate; audio that isn't English will come back in the spoken language")
+
+
 def asr_task_worker(task_data: dict) -> None:
     """
     Worker function that processes ASR tasks from the queue. 
@@ -1887,10 +1916,13 @@ def asr_task_worker(task_data: dict) -> None:
 
         display_name = os.path.basename(video_file) if video_file else task_id
 
+        _check_translation_allowed(task, language)
+
         # Detect audio start_time offset from source file (if accessible)
         audio_offset = get_audio_start_time(video_file) if video_file else 0.0
 
         def local():
+            _check_model_can_translate(task, language)
             start_model()
             if transcribe_backend == 'whispercpp':
                 audio = _audio_for_whispercpp(file_content, encode)
@@ -3321,6 +3353,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
     """
 
     try:
+        _check_translation_allowed(transcription_type, force_language.to_iso_639_1())
 
         # Check if the file is an audio file before trying to extract audio
         file_name, file_extension = os.path.splitext(file_path)
@@ -3330,6 +3363,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         display_name = os.path.basename(file_path)
 
         def local():
+            _check_model_can_translate(transcription_type, force_language.to_iso_639_1())
             start_model()
             if transcribe_backend == 'whispercpp':
                 # A chosen track arrives as WAV bytes; otherwise extract the default audio track.
