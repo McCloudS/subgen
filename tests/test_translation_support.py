@@ -1,5 +1,6 @@
-"""Translations are refused when the model can't do them (turbo, distil; #237, #296) or when ALLOW_TRANSLATION is off."""
+"""Translations are refused when the model can't do them (turbo, distil; #237, #296) or with TRANSCRIBE_OR_TRANSLATE=transcribe_only."""
 import os
+import subprocess
 import sys
 from unittest.mock import MagicMock
 
@@ -101,15 +102,25 @@ def test_folder_and_webhook_jobs_are_refused_too(model, monkeypatch, caplog):
     assert "can't translate 'ja' audio" in caplog.text
 
 
-def test_translation_is_allowed_by_default():
-    assert subgen.allow_translation is True
+@pytest.mark.parametrize("value,job_type,allowed", [
+    (None, "transcribe", True), ("transcribe", "transcribe", True), ("translate", "translate", True),
+    ("transcribe_only", "transcribe", False), ("Transcribe_Only", "transcribe", False),
+])
+def test_setting(value, job_type, allowed):
+    env = {k: v for k, v in os.environ.items() if k != "TRANSCRIBE_OR_TRANSLATE"}
+    if value:
+        env["TRANSCRIBE_OR_TRANSLATE"] = value
+    code = "import tests.conftest, subgen; print(subgen.transcribe_or_translate, subgen.allow_translation)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env,
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    assert out.stdout.split()[-2:] == [job_type, str(allowed)], out.stderr
 
 
 @pytest.mark.parametrize("language", ["ja", "", None])
 def test_turned_off_refuses_with_any_model(model, monkeypatch, language):
     model("large-v3")
     monkeypatch.setattr(subgen, "allow_translation", False)
-    with pytest.raises(RuntimeError, match="ALLOW_TRANSLATION=False"):
+    with pytest.raises(RuntimeError, match="TRANSCRIBE_OR_TRANSLATE=transcribe_only"):
         subgen._check_translation_allowed("translate", language)
     subgen._check_translation_allowed("translate", "en")
     subgen._check_translation_allowed("transcribe", language)
@@ -122,7 +133,7 @@ def test_turned_off_applies_to_the_cloud_too(model, monkeypatch):
     monkeypatch.setattr(subgen, "_mermeow_mode", lambda: "cloud")
     monkeypatch.setattr(subgen, "_mermeow_request", cloud)
     result, transcribe, _ = _asr(monkeypatch)
-    assert "ALLOW_TRANSLATION=False" in result.error
+    assert "TRANSCRIBE_OR_TRANSLATE=transcribe_only" in result.error
     cloud.assert_not_called()
     transcribe.assert_not_called()
 
@@ -135,4 +146,4 @@ def test_turned_off_stops_folder_and_webhook_jobs_before_extracting_audio(model,
     monkeypatch.setattr(subgen, "delete_model", MagicMock())
     subgen.gen_subtitles("/media/show.mkv", "translate", subgen.LanguageCode.JAPANESE)
     extract.assert_not_called()
-    assert "ALLOW_TRANSLATION=False" in caplog.text
+    assert "TRANSCRIBE_OR_TRANSLATE=transcribe_only" in caplog.text

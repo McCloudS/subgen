@@ -169,7 +169,10 @@ skip_startup_scan = convert_to_bool(os.getenv('SKIP_STARTUP_SCAN', False))
 queue_file = os.getenv('QUEUE_FILE', os.path.join(model_location, 'subgen_queue.json'))
 transcribe_folders = os.getenv('TRANSCRIBE_FOLDERS', '')
 transcribe_or_translate = os.getenv('TRANSCRIBE_OR_TRANSLATE', 'transcribe').lower()
-allow_translation = convert_to_bool(os.getenv('ALLOW_TRANSLATION', True))
+# transcribe_only also refuses translations that a request asks for; everywhere else it means transcribe
+allow_translation = transcribe_or_translate != 'transcribe_only'
+if not allow_translation:
+    transcribe_or_translate = 'transcribe'
 clear_vram_on_complete = convert_to_bool(os.getenv('CLEAR_VRAM_ON_COMPLETE', True))
 compute_type = os.getenv('COMPUTE_TYPE', 'auto')
 append = convert_to_bool(os.getenv('APPEND', False))
@@ -1869,9 +1872,9 @@ _NO_TRANSLATION_MODEL = re.compile(r'turbo|distil', re.IGNORECASE)
 
 
 def _check_translation_allowed(task: str, language: str) -> None:
-    """Raise when ALLOW_TRANSLATION is off and this job would translate. English audio needs no translation."""
+    """Raise when TRANSCRIBE_OR_TRANSLATE=transcribe_only and this job would translate. English audio needs no translation."""
     if task == 'translate' and not allow_translation and (language or '').lower() != 'en':
-        raise RuntimeError(f"translation is turned off (ALLOW_TRANSLATION=False); not translating '{language or 'unknown'}' audio")
+        raise RuntimeError(f"translation is turned off (TRANSCRIBE_OR_TRANSLATE=transcribe_only); not translating '{language or 'unknown'}' audio")
 
 
 def _check_model_can_translate(task: str, language: str) -> None:
