@@ -9,6 +9,9 @@
 <details>
 <summary><strong>Updates:</strong></summary>
 
+23 Dec 2026: A subtitle file now only counts for a video if its name is the video's name, optionally followed by a dot and more (`Movie.srt`, `Movie.en.srt`). Before, `episode2.en.srt` also counted for `episode.mkv`. Names without that dot, like `Movie English.srt` or `Movie-en.srt`, no longer count, so those videos may get new subtitles on the next scan; rename the files to `Movie.en.srt` to keep them skipped.  
+Also new: the log shows progress for whisper.cpp jobs, `WHISPER_CPP_DTW=True` times words more accurately after pauses (slower, off by default), and translations that `large-v3-turbo` and `distil-*` models can't do are refused instead of saving subtitles in the wrong language. `TRANSCRIBE_OR_TRANSLATE=transcribe_only` refuses all translations. Jellyfin webhooks can queue the next episode, season or series (`QUEUE_NEXT_EPISODE`, `QUEUE_SEASON`, `QUEUE_SERIES`).
+
 12 Dec 2026: [mermeow](#mermeow) can now translate subtitles into any language through Bazarr's OpenAI-compatible translator, not just into English.
 
 6 Dec 2026: New `SPEECH_CHECK` (default `True`) turns off just the speech check: lines Whisper was unsure of, with no speech detected under them, are kept instead of dropped. The speech check can drop real dialogue that Silero doesn't hear, mostly whispering and short exclamations over noise; set `SPEECH_CHECK=False` if you'd rather fix a bad line than lose a real one. Loop and invented-credit removal stay on. With `DEBUG=True` every dropped line is logged with its time and text.
