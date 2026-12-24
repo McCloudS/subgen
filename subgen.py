@@ -68,7 +68,6 @@ import wave
 import xml.etree.ElementTree as ET
 import zlib
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -513,8 +512,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
         return saved
 
     def is_idle(self):
-        with self._lock:
-            return self.empty() and len(self._processing) == 0
+        # unfinished_tasks only drops at task_done(), so it also covers a job that get() has
+        # popped but the worker hasn't registered in _processing yet.
+        with self.mutex:
+            return self.unfinished_tasks == 0
 
     def is_active(self, task_id):
         """Checks if a task_id is currently queued or processing."""
@@ -592,16 +593,16 @@ def transcription_worker():
             logging.error(f"Error processing task: {e}", exc_info=True)
         finally:
             if task:
-                task_queue.task_done()
                 task_queue.mark_done(task)
-                
+
                 # Now that the detect task is removed from processing, it's safe to queue the transcription
                 if next_task:
                     if task_queue.put(next_task):
                         logging.debug(f"Queued transcription for detected language: {next_task['path']}")
                     else:
                         logging.debug(f"Transcription already queued/processing for: {next_task['path']}")
-                        
+
+                task_queue.task_done()
                 delete_model()
 
 # Create worker threads
@@ -3868,8 +3869,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
     if not force_language and should_whisper_detect_audio_language:
         detect_task = {'path': file_path, 'type': "detect_language"}
         detect_task.update(task_kwargs)
-        task_queue.put(detect_task)
-        return True
+        return task_queue.put(detect_task)
 
     task = {
         'path': file_path,
@@ -3879,8 +3879,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
     }
     task.update(task_kwargs)
 
-    task_queue.put(task)
-    return True
+    return task_queue.put(task)
 
 def restore_queue() -> int:
     """Queue again the file jobs saved before the last shutdown. Normal skip rules apply, so a file
@@ -4178,8 +4177,9 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
     for file_name in listing.files:
         subtitle_name, ext = os.path.splitext(file_name)
 
-        # Ensure the subtitle name starts with the video name
-        if not subtitle_name.startswith(video_name):
+        # The subtitle must belong to this video: the exact stem, or the stem followed by a dot.
+        # A bare startswith() would let "episode2.eng.srt" count for "episode.mkv".
+        if subtitle_name != video_name and not subtitle_name.startswith(video_name + "."):
             continue
 
         # Extract parts after video filename
@@ -5340,8 +5340,10 @@ def _probe_workers() -> int:
         logging.warning(f"Invalid PROBE_WORKERS={value!r}, using {default}")
         return default
 
-# How many files the prefetching walk may run ahead of the decision loop, per worker. Keeps the
-# probed-but-unused entries far below probe_cache.MEMO_SIZE so they are not evicted before use.
+# How many files the prefetching walk may run ahead of the decision loop, per worker, before it
+# reads the next directory. Keeps the probed-but-unused entries far below probe_cache.MEMO_SIZE so
+# they are not evicted before use. A directory is submitted whole, so a folder with more media
+# files than MEMO_SIZE can still evict some; those are probed again when the scan reaches them.
 _PROBE_LOOKAHEAD_PER_WORKER = 8
 
 def _walk_unskipped(path, onerror):
@@ -5353,12 +5355,58 @@ def _walk_unskipped(path, onerror):
             continue
         yield root, files
 
+class _ProbePrefetchPool:
+    """A few daemon threads that run speculative probes for one scan.
+
+    Not a ThreadPoolExecutor: Python joins those workers at interpreter exit, so one probe stuck
+    on an unresponsive share could hold up shutdown. shutdown() drops probes not yet started and
+    waits at most _SHUTDOWN_WAIT_SECONDS for running ones; a stuck probe is left to the process.
+    """
+    _SHUTDOWN_WAIT_SECONDS = 1.0
+
+    def __init__(self, workers):
+        self._jobs = queue.Queue()
+        self._threads = [threading.Thread(target=self._run, name=f"probe-prefetch-{i}", daemon=True)
+                         for i in range(workers)]
+        for thread in self._threads:
+            thread.start()
+
+    def _run(self):
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            fn, args, kwargs = job
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                # The decision loop probes the file again and reports the failure there.
+                pass
+
+    def submit(self, fn, *args, **kwargs):
+        self._jobs.put((fn, args, kwargs))
+
+    def shutdown(self):
+        while True:
+            try:
+                self._jobs.get_nowait()
+            except queue.Empty:
+                break
+        for _ in self._threads:
+            self._jobs.put(None)
+        deadline = time.monotonic() + self._SHUTDOWN_WAIT_SECONDS
+        for thread in self._threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in self._threads):
+            logging.debug("A prefetch probe is still running; it exits with the process")
+
 def _walk_with_prefetch(path, onerror, workers):
     """Yields (root, files) like _walk_unskipped and, with workers > 1, probes files ahead.
 
-    Probes for up to workers * _PROBE_LOOKAHEAD_PER_WORKER media files are submitted to a thread
-    pool before the consumer reaches them, so the cache is warm when the decision loop does. A
-    failed probe is simply not cached and the decision loop re-probes it.
+    Directories are read ahead until probes for workers * _PROBE_LOOKAHEAD_PER_WORKER media
+    files have been submitted to _ProbePrefetchPool, so the cache is warm when the decision loop
+    gets there. Each directory is submitted whole, because nothing resumes prefetching inside it
+    once it is yielded. A failed probe is simply not cached and the decision loop re-probes it.
     """
     walker = _walk_unskipped(path, onerror)
     if workers <= 1:
@@ -5368,7 +5416,7 @@ def _walk_with_prefetch(path, onerror, workers):
     window = workers * _PROBE_LOOKAHEAD_PER_WORKER
     pending = deque()  # (root, files, probes submitted) for directories walked but not yet yielded
     ahead = 0          # probes submitted for the directories in `pending`
-    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe-prefetch")
+    pool = _ProbePrefetchPool(workers)
     try:
         while True:
             # The len(pending) bound stops directories without media from being walked unboundedly.
@@ -5391,7 +5439,7 @@ def _walk_with_prefetch(path, onerror, workers):
             ahead -= submitted
             yield root, files
     finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+        pool.shutdown()
 
 def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
     # The directory listing cache is only valid for the duration of one scan.
