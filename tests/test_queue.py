@@ -137,6 +137,56 @@ class TestConcurrency:
         assert sum(successes) == 1, "Exactly one put should succeed for the same path"
 
 
+class TestIsIdle:
+    def test_idle_when_empty(self, q):
+        assert q.is_idle() is True
+
+    def test_not_idle_when_queued(self, q):
+        q.put(_task("/a.mkv"))
+        assert q.is_idle() is False
+
+    def test_not_idle_between_pop_and_processing_registration(self, q):
+        # Simulate the instant inside get(): the heap item is already popped but the path has
+        # not been moved to _processing yet. is_idle must not report the system idle here.
+        import queue as _queue
+        q.put(_task("/a.mkv"))
+        _queue.PriorityQueue.get(q)
+        assert q.is_idle() is False
+        q.task_done()
+
+    def test_idle_after_task_done(self, q):
+        q.put(_task("/a.mkv"))
+        item = q.get()
+        q.task_done()
+        q.mark_done(item)
+        assert q.is_idle() is True
+
+
+class TestGenSubtitlesQueueReturn:
+    def _patch_admission(self, monkeypatch, put_result):
+        class FakeQueue:
+            def is_active(self, path):
+                return False
+
+            def put(self, item):
+                return put_result
+
+        monkeypatch.setattr(subgen, "has_audio", lambda path: True)
+        monkeypatch.setattr(subgen, "get_audio_tracks", lambda path: [])
+        monkeypatch.setattr(subgen, "choose_transcribe_language", lambda path, lang, audio_tracks=None: lang)
+        monkeypatch.setattr(subgen, "should_skip_file", lambda *a, **k: False)
+        monkeypatch.setattr(subgen, "should_whisper_detect_audio_language", False)
+        monkeypatch.setattr(subgen, "task_queue", FakeQueue())
+
+    def test_reports_refused_put(self, monkeypatch):
+        self._patch_admission(monkeypatch, put_result=False)
+        assert subgen.gen_subtitles_queue("/a/b.mkv", "transcribe") is False
+
+    def test_reports_accepted_put(self, monkeypatch):
+        self._patch_admission(monkeypatch, put_result=True)
+        assert subgen.gen_subtitles_queue("/a/b.mkv", "transcribe") is True
+
+
 class TestPersistence:
     """File jobs survive a restart through the queue file; uploads don't."""
 

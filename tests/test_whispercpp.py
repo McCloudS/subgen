@@ -7,12 +7,16 @@ import io
 import json
 import logging
 import os
+import subprocess
 import wave
 from unittest.mock import MagicMock
 
 import pytest
 
 import subgen
+
+
+_REAL_RUN = subprocess.run  # tests replace subprocess.run
 
 
 def _fake_run_writing(json_payload, stderr="", returncode=0):
@@ -193,6 +197,103 @@ class TestTranscribeCommand:
             subgen._transcribe_whispercpp(b"RIFF", "transcribe", "en", "x.mkv")
 
 
+class TestDtwArgs:
+    TURBO = "/models/ggml-large-v3-turbo-q5_0.bin"
+
+    def test_off_by_default(self):
+        assert subgen.whisper_cpp_dtw is False
+        assert subgen._whispercpp_dtw_args(self.TURBO) == []
+
+    def test_dtw_turns_flash_attention_off(self, monkeypatch):
+        monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
+        assert subgen._whispercpp_dtw_args(self.TURBO) == ["--dtw", "large.v3.turbo", "-nfa"]
+
+    def test_reaches_whisper_cli(self, wcp, monkeypatch):
+        monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
+        monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: self.TURBO)
+        run = _fake_run_writing({"result": {"language": "en"}, "transcription": []})
+        monkeypatch.setattr(subgen.subprocess, "run", run)
+        subgen._transcribe_whispercpp(b"x", "transcribe", "en", "a.wav")
+        assert "--dtw" in run.calls[0]
+
+    @pytest.mark.parametrize("name,preset", [
+        ("large-v3-turbo-q5_0", "large.v3.turbo"), ("large-v3-turbo", "large.v3.turbo"), ("large-v3-q5_0", "large.v3"),
+        ("large-v2-q8_0", "large.v2"), ("medium-q8_0", "medium"), ("small.en-q5_1", "small.en"), ("tiny", "tiny"),
+        ("distil-large-v3.5", ""), ("my-finetune", ""), ("large-v2-turbo", ""), ("large-v3.en", ""),
+    ])
+    def test_dtw_preset(self, name, preset):
+        assert subgen._whispercpp_dtw_preset(f"/models/ggml-{name}.bin") == preset
+
+    def test_model_without_preset_warns_once(self, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
+        subgen._whispercpp_dtw_preset.cache_clear()
+        for _ in range(2):
+            assert subgen._whispercpp_dtw_args("/models/my-finetune.bin") == []
+        assert caplog.text.count("WHISPER_CPP_DTW has no effect with my-finetune.bin") == 1
+
+    def test_setting_comes_from_the_environment(self):
+        import sys
+        code = "import tests.conftest, subgen; print(subgen.whisper_cpp_dtw)"
+        out = _REAL_RUN([sys.executable, "-c", code], capture_output=True, text=True, cwd=os.path.dirname(os.path.dirname(__file__)),
+                        env={**os.environ, "WHISPER_CPP_DTW": "True"})
+        assert out.stdout.split()[-1:] == ["True"], out.stderr
+
+    def test_dtw_abort_is_retried_without_dtw(self, wcp, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "whisper_cpp_dtw", True)
+        monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: self.TURBO)
+        ok = _fake_run_writing({"result": {"language": "en"}, "transcription": []})
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if "--dtw" in cmd:
+                return subprocess.CompletedProcess(cmd, -6, "", "WHISPER_ASSERT: filter_width < a->ne[2]")
+            return ok(cmd, **kwargs)
+        monkeypatch.setattr(subgen.subprocess, "run", run)
+        assert subgen._transcribe_whispercpp(b"x", "transcribe", "en", "a.wav").language == "en"
+        assert len(calls) == 2 and "large.v3.turbo" not in calls[1]
+        assert "without DTW timing" in caplog.text
+
+
+class TestDtwTimes:
+    @staticmethod
+    def _tok(text, start, end, dtw=-1):
+        return {"text": text, "offsets": {"from": start, "to": end}, "t_dtw": dtw, "p": 0.9}
+
+    def test_word_stretched_over_a_pause_starts_at_the_speech(self):
+        words = subgen._wcp_tokens_to_words([{"offsets": {"from": 0, "to": 5000}, "text": " Damn it.", "tokens": [
+            self._tok(" Damn", 0, 4800, 450), self._tok(" it", 4800, 4900, 470), self._tok(".", 4900, 5000, 480)]}])
+        assert [(w["word"], w["start"], w["end"]) for w in words] == [("Damn", 4.1, 4.5), ("it.", 4.5, 4.8)]
+
+    def test_words_never_overlap_across_segments(self):
+        words = subgen._wcp_tokens_to_words([
+            {"offsets": {"from": 0, "to": 1000}, "text": " One", "tokens": [self._tok(" One", 0, 1000, 100)]},
+            {"offsets": {"from": 1000, "to": 2000}, "text": " two", "tokens": [self._tok(" two", 1000, 2000, 120)]},
+            {"offsets": {"from": 2000, "to": 3000}, "text": " three", "tokens": [self._tok(" three", 2000, 3000, 110)]}])
+        assert all(a["end"] <= b["start"] for a, b in zip(words, words[1:]))
+        assert all(w["start"] <= w["end"] for w in words)
+
+    def test_punctuation_before_a_pause_does_not_hold_the_word(self):
+        words = subgen._wcp_tokens_to_words([{"offsets": {"from": 0, "to": 2600}, "text": " Americans.", "tokens": [
+            self._tok(" Americans", 1500, 2000, 196), self._tok(".", 2000, 2600, 836)]}])
+        assert [(w["word"], w["end"]) for w in words] == [("Americans.", 2.36)]
+
+    def test_word_is_not_timed_before_its_segment(self):
+        words = subgen._wcp_tokens_to_words([{"offsets": {"from": 17000, "to": 27000}, "text": " And so", "tokens": [
+            self._tok(" And", 17000, 17300, 1336), self._tok(" so", 17300, 17600, 1750)]}])
+        assert [w["start"] for w in words] == [17.0, 17.1]
+
+    def test_without_dtw_keeps_the_estimated_times(self):
+        words = subgen._wcp_tokens_to_words([{"offsets": {"from": 0, "to": 900}, "text": " Hallo",
+                                              "tokens": [self._tok(" Hallo", 100, 900)]}])
+        assert (words[0]["start"], words[0]["end"]) == (0.1, 0.9)
+
+    def test_server_reply_keeps_dtw_times(self):
+        data = subgen._whisper_server_to_cli_json({"language": "english", "segments": [
+            {"text": " Hi", "start": 0.0, "end": 1.0, "words": [{"word": " Hi", "start": 0.0, "end": 1.0, "t_dtw": 90}]}]})
+        assert data["transcription"][0]["tokens"][0]["t_dtw"] == 90
+
+
 class TestDeviceLogging:
     def test_logs_gpu_once(self, wcp, caplog):
         stderr = "whisper_backend_init_gpu: using Vulkan0 backend\n"
@@ -346,6 +447,9 @@ class H(BaseHTTPRequestHandler):
         fields["file_bytes"] = fields.pop("file")
         with open(log, "a") as f:
             f.write(json.dumps(fields) + "\n")
+        if fields.get("detect_language") != "true":
+            print("operator(): processing 'audio.wav' (960000 samples, 60.0 sec), 4 threads, 1 processors, lang = en ...", flush=True)
+            print("whisper_print_progress_callback: progress =  50%", flush=True)
         if os.environ.get("FAKE_SERVER_SLOW"):
             time.sleep(float(os.environ["FAKE_SERVER_SLOW"]))
         body = {"text": "", "language": "english"} if fields.get("detect_language") == "true" else REPLY
@@ -469,6 +573,11 @@ class TestWhisperServer:
         args = fake_server.starts()[0]
         assert args[args.index("--host") + 1] == "127.0.0.1" and args[args.index("-mc") + 1] == "0"
 
+    def test_dtw_args_reach_the_server(self, fake_server, monkeypatch):
+        monkeypatch.setattr(subgen, "_whispercpp_dtw_args", lambda model_path: ["--dtw", "tiny", "-nfa"])
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        assert "--dtw" in fake_server.starts()[0]
+
     def test_detects_language_with_server(self, fake_server):
         assert subgen.detect_language_whispercpp(_wav()) == "en"
         assert fake_server.requests()[0]["detect_language"] == "true"
@@ -500,6 +609,46 @@ class TestWhisperServer:
         result = subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
         assert result.language == "de" and len(fake_server.cli.calls) == 1
         assert subgen._wcp_servers_count == 0 and subgen._wcp_servers_idle == []
+
+    @pytest.fixture
+    def progress_lines(self, fake_server, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "docker_status", "Docker")
+        monkeypatch.setenv("FAKE_SERVER_SLOW", "0.5")  # time for the log thread to read the progress line
+        caplog.set_level("DEBUG")
+        return lambda: [r.message for r in caplog.records if "%" in r.message and "Jobs:" in r.message]
+
+    def test_logs_progress_with_the_title(self, fake_server, progress_lines):
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "Show - S01E01.mkv")
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "Show - S01E02.mkv")  # same server
+        assert "-pp" in fake_server.starts()[0] and len(fake_server.starts()) == 1
+        first, second = progress_lines()
+        assert "S01E01" in first and "S01E02" in second
+        assert " 50% " in first and "30/60 " in first
+
+    def test_progress_does_not_need_a_wav_header(self, fake_server, progress_lines):
+        subgen._transcribe_whispercpp(b"ID3 an mp3 upload", "transcribe", "", "a.mp3")  # the length comes from whisper-server
+        assert " 50% " in progress_lines()[0] and "30/60 " in progress_lines()[0]
+
+    def test_language_detection_logs_no_progress(self, fake_server, progress_lines):
+        subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")
+        subgen.detect_language_whispercpp(_wav())
+        assert len(progress_lines()) == 1
+
+    def test_failing_progress_does_not_stop_the_log_thread(self, fake_server, progress_lines, monkeypatch):
+        monkeypatch.setattr(subgen.ProgressHandler, "__call__", MagicMock(side_effect=ValueError("boom")))
+        for name in ("a.wav", "b.wav"):
+            assert subgen._transcribe_whispercpp(_wav(), "transcribe", "", name).language == "en"
+        assert subgen.ProgressHandler.__call__.call_count == 2  # still reading after the first failure
+
+    def test_progress_never_exceeds_100_percent(self, monkeypatch, caplog):
+        monkeypatch.setattr(subgen, "docker_status", "Docker")
+        caplog.set_level("INFO")
+        server = subgen._WhisperServer("m.bin")
+        server.title = "a.wav"
+        server.proc = MagicMock(stdout=["processing 'audio.wav' (3200000 samples, 200.0 sec), 4 threads\n",
+                                        "whisper_print_progress_callback: progress = 105%\n"])
+        server._read_output()
+        assert "100% |   200/200" in caplog.text
 
     def test_idle_cleanup_stops_server(self, fake_server):
         subgen._transcribe_whispercpp(_wav(), "transcribe", "", "a.wav")

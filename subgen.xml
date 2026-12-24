@@ -32,8 +32,11 @@
     <WebUI>http://[IP]:[PORT:9000]/docs</WebUI>
     <TemplateURL>https://raw.githubusercontent.com/McCloudS/subgen/main/subgen.xml</TemplateURL>
     <Icon>https://raw.githubusercontent.com/McCloudS/subgen/main/icon.png</Icon>
-    <Date>2026-12-22</Date>
-    <Changes>### 2026-12-22
+    <Date>2026-12-24</Date>
+    <Changes>### 2026-12-24
+- Use TRANSCRIBE_OR_TRANSLATE=transcribe_only instead of a second setting
+
+### 2026-12-22
 - CPU image: default to medium-q8_0, and suggest a q8_0 model when picking the CPU image
 
 Choose the NVIDIA, Intel/AMD (Vulkan) or CPU image when installing. Whisper Model is now a dropdown, with Custom Model File for your own GGML file; added a Media path; Plex and Jellyfin tokens are masked. Now uses whisper.cpp. Models are kept in /subgen/models. Removed TRANSCRIBE_DEVICE, COMPUTE_TYPE, WORD_LEVEL_HIGHLIGHT and CUSTOM_REGROUP (no longer used).</Changes>
@@ -55,7 +58,7 @@ Choose the NVIDIA, Intel/AMD (Vulkan) or CPU image when installing. Whisper Mode
     <Config Name="Variable: JELLYFINTOKEN" Target="JELLYFINTOKEN" Default="token here" Description="Generate a token inside the Jellyfin interface" Type="Variable" Display="advanced" Required="false" Mask="true"/>
     <Config Name="Variable: WEBHOOKPORT" Target="WEBHOOKPORT" Default="9000" Description="Change this if you need a different port for your webhook" Type="Variable" Display="advanced" Required="false" Mask="false"/>
     <Config Name="Variable: TRANSCRIBE_FOLDERS" Target="TRANSCRIBE_FOLDERS" Default="" Description="Takes a pipe '|' separated list (For example: /media/tv|/media/movies). Use container paths under the Media path mapping above (or any extra path you add), never host paths such as /mnt/user/... and iterates through and adds those files to be queued for subtitle generation if they don't have internal subtitles" Type="Variable" Display="advanced" Required="false" Mask="false"/>
-    <Config Name="Variable: TRANSCRIBE_OR_TRANSLATE" Target="TRANSCRIBE_OR_TRANSLATE" Default="transcribe" Description="Takes either 'transcribe' or 'translate'. Transcribe will transcribe the audio in the same language as the input. Translate will transcribe and translate into English." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+    <Config Name="Variable: TRANSCRIBE_OR_TRANSLATE" Target="TRANSCRIBE_OR_TRANSLATE" Default="transcribe" Description="Takes 'transcribe', 'translate' or 'transcribe_only'. Transcribe will transcribe the audio in the same language as the input. Translate will transcribe and translate into English. 'transcribe_only' also refuses translations that Bazarr asks for." Type="Variable" Display="advanced" Required="false" Mask="false"/>
     <Config Name="Variable: DEBUG" Target="DEBUG" Default="True" Description="Provides some debug data that can be helpful to troubleshoot path mapping and other issues." Type="Variable" Display="advanced" Required="false" Mask="false"/>
     <Config Name="Variable: FORCE_DETECTED_LANGUAGE_TO" Target="FORCE_DETECTED_LANGUAGE_TO" Default="" Description="This is to force the model to a language instead of the detected one, takes a 2 letter language code. For example, your audio is French but keeps detecting as English, you would set it to 'fr'" Type="Variable" Display="advanced" Required="false" Mask="false"/>
     <Config Name="Variable: CLEAR_VRAM_ON_COMPLETE" Target="CLEAR_VRAM_ON_COMPLETE" Default="False" Description="This will delete the model and do garbage collection when queue is empty. Good if you need to use the VRAM for something else." Type="Variable" Display="advanced" Required="false" Mask="false"/>

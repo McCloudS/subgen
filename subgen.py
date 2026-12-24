@@ -47,6 +47,7 @@ import asyncio
 import ctypes
 import ctypes.util
 import errno
+import functools
 import gc
 import hashlib
 import heapq
@@ -68,7 +69,6 @@ import wave
 import xml.etree.ElementTree as ET
 import zlib
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -169,6 +169,10 @@ skip_startup_scan = convert_to_bool(os.getenv('SKIP_STARTUP_SCAN', False))
 queue_file = os.getenv('QUEUE_FILE', os.path.join(model_location, 'subgen_queue.json'))
 transcribe_folders = os.getenv('TRANSCRIBE_FOLDERS', '')
 transcribe_or_translate = os.getenv('TRANSCRIBE_OR_TRANSLATE', 'transcribe').lower()
+# transcribe_only also refuses translations that a request asks for; everywhere else it means transcribe
+allow_translation = transcribe_or_translate != 'transcribe_only'
+if not allow_translation:
+    transcribe_or_translate = 'transcribe'
 clear_vram_on_complete = convert_to_bool(os.getenv('CLEAR_VRAM_ON_COMPLETE', True))
 compute_type = os.getenv('COMPUTE_TYPE', 'auto')
 append = convert_to_bool(os.getenv('APPEND', False))
@@ -180,6 +184,7 @@ max_segment_secs = float(os.getenv('MAX_SEGMENT_SECS', '5.0'))
 vad_filter = convert_to_bool(os.getenv('VAD_FILTER', False))
 hallucination_filter = convert_to_bool(os.getenv('HALLUCINATION_FILTER', True))
 speech_check = convert_to_bool(os.getenv('SPEECH_CHECK', True))
+whisper_cpp_dtw = convert_to_bool(os.getenv('WHISPER_CPP_DTW', False))
 whisper_cpp_model = os.getenv('WHISPER_CPP_MODEL', '')
 whisper_cpp_repo = os.getenv('WHISPER_CPP_REPO', '')
 whisper_cli_path = os.getenv('WHISPER_CLI_PATH', 'whisper-cli')
@@ -513,8 +518,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
         return saved
 
     def is_idle(self):
-        with self._lock:
-            return self.empty() and len(self._processing) == 0
+        # unfinished_tasks only drops at task_done(), so it also covers a job that get() has
+        # popped but the worker hasn't registered in _processing yet.
+        with self.mutex:
+            return self.unfinished_tasks == 0
 
     def is_active(self, task_id):
         """Checks if a task_id is currently queued or processing."""
@@ -592,16 +599,16 @@ def transcription_worker():
             logging.error(f"Error processing task: {e}", exc_info=True)
         finally:
             if task:
-                task_queue.task_done()
                 task_queue.mark_done(task)
-                
+
                 # Now that the detect task is removed from processing, it's safe to queue the transcription
                 if next_task:
                     if task_queue.put(next_task):
                         logging.debug(f"Queued transcription for detected language: {next_task['path']}")
                     else:
                         logging.debug(f"Transcription already queued/processing for: {next_task['path']}")
-                        
+
+                task_queue.task_done()
                 delete_model()
 
 # Create worker threads
@@ -1864,6 +1871,31 @@ def _route_transcription(local, audio, task, language, job):
     return result if result is not None else local()
 
 
+_NO_TRANSLATION_MODEL = re.compile(r'turbo|distil', re.IGNORECASE)
+
+
+def _check_translation_allowed(task: str, language: str) -> None:
+    """Raise when TRANSCRIBE_OR_TRANSLATE=transcribe_only and this job would translate. English audio needs no translation."""
+    if task == 'translate' and not allow_translation and (language or '').lower() != 'en':
+        raise RuntimeError(f"translation is turned off (TRANSCRIBE_OR_TRANSLATE=transcribe_only); not translating '{language or 'unknown'}' audio")
+
+
+def _check_model_can_translate(task: str, language: str) -> None:
+    """Raise when the model can't translate this audio to English.
+
+    Turbo and distilled models were trained on transcription only and ignore the translate task: they
+    return text in the spoken language, or fragments of both. English audio needs no translation, and
+    when the language isn't known yet, it may turn out to be English."""
+    if task != 'translate' or (language or '').lower() == 'en':
+        return
+    name = os.path.basename(whisper_cpp_model) if transcribe_backend == 'whispercpp' and whisper_cpp_model else whisper_model
+    if not _NO_TRANSLATION_MODEL.search(name):
+        return
+    if language:
+        raise RuntimeError(f"{name} can't translate '{language}' audio to English; use a model that can, such as large-v3 or medium")
+    logging.warning(f"{name} can't translate; audio that isn't English will come back in the spoken language")
+
+
 def asr_task_worker(task_data: dict) -> None:
     """
     Worker function that processes ASR tasks from the queue. 
@@ -1884,10 +1916,13 @@ def asr_task_worker(task_data: dict) -> None:
 
         display_name = os.path.basename(video_file) if video_file else task_id
 
+        _check_translation_allowed(task, language)
+
         # Detect audio start_time offset from source file (if accessible)
         audio_offset = get_audio_start_time(video_file) if video_file else 0.0
 
         def local():
+            _check_model_can_translate(task, language)
             start_model()
             if transcribe_backend == 'whispercpp':
                 audio = _audio_for_whispercpp(file_content, encode)
@@ -2264,6 +2299,31 @@ _WCP_SPECIAL_TOKEN = re.compile(r'^\[.*\]$|^<\|.*\|>$')
 _WCP_SPEAKER_DASH  = re.compile(r'^\s*-\s*')
 
 
+_DTW_MAX_TOKEN_MS = 400
+
+
+def _apply_dtw_times(tokens: list, seg_start: int = 0, prev: int = 0) -> int:
+    """Replace estimated token times with DTW ones where whisper.cpp gives them.
+
+    t_dtw is where the alignment moves on to the next token, in hundredths of a second (-1: none).
+    A token starts where the previous one ended, but at most _DTW_MAX_TOKEN_MS earlier, so it never
+    reaches back over a pause. For punctuation before a pause, t_dtw is often the end of the pause,
+    so it adds at most _DTW_MAX_TOKEN_MS to its word. No token is timed before its segment starts.
+    prev is where the last token before these ended; returns the same for the next call."""
+    for tok in tokens:
+        t = tok.get('t_dtw', -1)
+        if t < 0:
+            continue
+        end = max(prev, seg_start, int(t) * 10)
+        if any(c.isalnum() for c in tok.get('text') or ''):
+            start = max(prev, seg_start, end - _DTW_MAX_TOKEN_MS)
+        else:
+            start, end = prev, min(end, prev + _DTW_MAX_TOKEN_MS)
+        tok['offsets'] = {'from': start, 'to': end}
+        prev = end
+    return prev
+
+
 def _wcp_tokens_to_words(transcription: list) -> list:
     """Extract word-level dicts from whisper.cpp full-JSON transcription array.
 
@@ -2272,6 +2332,7 @@ def _wcp_tokens_to_words(transcription: list) -> list:
     We merge continuations into the previous word so split_segments() sees real words.
     """
     words = []
+    dtw_end = 0
     for seg in transcription:
         seg_start = seg.get('offsets', {}).get('from', 0) / 1000.0
         seg_end   = seg.get('offsets', {}).get('to',   0) / 1000.0
@@ -2283,6 +2344,7 @@ def _wcp_tokens_to_words(transcription: list) -> list:
                 words.append({'word': text, 'start': seg_start, 'end': seg_end})
             continue
 
+        dtw_end = _apply_dtw_times(tokens, int(seg_start * 1000), dtw_end)
         force_new = True  # the first real token of a segment always starts a word
         for tok in tokens:
             raw = tok.get('text', '')
@@ -2421,6 +2483,26 @@ def whispercpp_threads() -> int:
     return max(min(4, cpus), min(16, cpus // max(1, concurrent_transcriptions)))
 
 
+_WCP_DTW_MODEL = re.compile(r'^ggml-((?:tiny|base|small|medium)(?:\.en)?|large-v[123]|large-v3-turbo)(?:-q\d_\w+)?\.bin$')
+
+
+@functools.lru_cache(maxsize=None)
+def _whispercpp_dtw_preset(model_path: str) -> str:
+    """whisper.cpp's --dtw preset for a model file, or '' (with one warning) when it has none."""
+    m = _WCP_DTW_MODEL.match(os.path.basename(model_path))
+    if not m:
+        logging.warning(f"WHISPER_CPP_DTW has no effect with {os.path.basename(model_path)}: "
+                        "whisper.cpp has no DTW preset for it, or the file isn't named ggml-<model>.bin")
+        return ''
+    return m.group(1).replace('-', '.')
+
+
+def _whispercpp_dtw_args(model_path: str) -> list:
+    """Options for whisper-cli and whisper-server. DTW doesn't work with flash attention."""
+    preset = _whispercpp_dtw_preset(model_path) if whisper_cpp_dtw else ''
+    return ['--dtw', preset, '-nfa'] if preset else []
+
+
 def _whispercpp_base_cmd(model_path: str, audio_path: str, output_prefix: str) -> list:
     cli = shutil.which(whisper_cli_path) or whisper_cli_path
     # -mc 0: don't feed previously decoded text back in as context. Same as
@@ -2428,7 +2510,7 @@ def _whispercpp_base_cmd(model_path: str, audio_path: str, output_prefix: str) -
     # falls into repetition loops (re-transcribing whole passages), which in testing on a
     # 22-minute episode raised WER from 7.5% to 10.6% and made it 25% slower.
     return [cli, '-m', model_path, '-f', audio_path, '-of', output_prefix,
-            '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_device_args()
+            '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_dtw_args(model_path) + _whispercpp_device_args()
 
 
 def _log_whispercpp_device(stderr: str) -> None:
@@ -2543,6 +2625,8 @@ def _whisper_server_to_cli_json(data: dict) -> dict:
             w_start, w_end = w.get('start'), w.get('end')
             if w_start is not None and w_end is not None:
                 tok['offsets'] = {'from': int(round(w_start * 1000)), 'to': int(round(w_end * 1000))}
+            if w.get('t_dtw') is not None:
+                tok['t_dtw'] = w['t_dtw']
             tokens.append(tok)
         seg_start = seg.get('start')
         seg_end = seg.get('end')
@@ -2558,6 +2642,10 @@ def _whisper_server_to_cli_json(data: dict) -> dict:
             'transcription': transcription}
 
 
+_WCP_PROCESSING_RE = re.compile(r"processing '.*' \(\d+ samples, ([\d.]+) sec\)")
+_WCP_PROGRESS_RE = re.compile(r"whisper_print_progress_callback: progress = *(\d+)%")
+
+
 class _WhisperServer:
     """One whisper-server process with one model loaded, bound to localhost on a free port."""
 
@@ -2566,10 +2654,22 @@ class _WhisperServer:
         self.proc = None
         self.url = ''
         self.output = deque(maxlen=200)
+        self.title = None  # log progress under this name; None: don't log it
 
     def _read_output(self):
+        progress, duration = None, 0.0
         for line in self.proc.stdout:
             line = line.rstrip()
+            started = _WCP_PROCESSING_RE.search(line)
+            if started:
+                progress, duration = ProgressHandler(self.title) if self.title else None, float(started.group(1))
+            percent = _WCP_PROGRESS_RE.search(line) if progress else None
+            if percent:
+                try:
+                    progress(duration * min(int(percent.group(1)), 100) / 100, duration)
+                except Exception as e:  # this thread must keep reading, or the server blocks on a full pipe
+                    logging.debug(f"Could not log progress: {e}")
+                continue
             self.output.append(line)
             logging.debug(f"whisper-server: {line}")
 
@@ -2579,7 +2679,7 @@ class _WhisperServer:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         cmd = [_whisper_server_binary(), '-m', self.model_path, '--host', '127.0.0.1', '--port', str(port),
-               '-t', str(whispercpp_threads()), '-mc', '0'] + _whispercpp_device_args()
+               '-t', str(whispercpp_threads()), '-mc', '0', '-pp'] + _whispercpp_dtw_args(self.model_path) + _whispercpp_device_args()
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      errors='replace', start_new_session=True)
         threading.Thread(target=self._read_output, daemon=True, name='whisper-server-log').start()
@@ -2697,7 +2797,7 @@ def stop_whisper_servers() -> int:
 _wcp_server_missing_logged = False
 
 
-def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int):
+def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int, title: str = None):
     """Run one request on a whisper-server; None if no server is available (use whisper-cli)."""
     global _wcp_server_missing_logged
     if not whisper_cpp_server:
@@ -2711,6 +2811,7 @@ def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int):
     server = _checkout_whisper_server(model_path)
     if server is None:
         return None
+    server.title = title
     try:
         return server.inference(wav_bytes, dict(fields), timeout)
     finally:
@@ -2821,7 +2922,10 @@ _SILENCE_RMS = 10 ** (-55 / 20)  # -55 dBFS: far below any dialogue, above digit
 def _wav_duration(audio_bytes: bytes) -> float:
     try:
         with wave.open(io.BytesIO(audio_bytes)) as wf:
-            return wf.getnframes() / float(wf.getframerate())
+            # ffmpeg can't fill in the sizes in the header when it writes to a pipe, so don't trust them
+            # beyond the audio that is there
+            frames = min(wf.getnframes(), len(audio_bytes) // (wf.getnchannels() * wf.getsampwidth()))
+            return frames / float(wf.getframerate())
     except Exception:
         return 0.0
 
@@ -2897,7 +3001,7 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
             if task == 'translate':
                 fields['translate'] = 'true'
             try:
-                server_json = _whisper_server_request(audio_bytes, fields, timeout)
+                server_json = _whisper_server_request(audio_bytes, fields, timeout, display_name)
                 if server_json is not None:
                     logging.info(f"whisper.cpp: transcribed {display_name} with whisper-server")
                     data = _whisper_server_to_cli_json(server_json)
@@ -2907,7 +3011,15 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
                 logging.warning(f"{e}; transcribing {display_name} with whisper-cli instead")
         if data is None:
             logging.info(f"whisper.cpp: transcribing {display_name}")
-            _run_whispercpp(cmd, timeout=timeout)
+            try:
+                _run_whispercpp(cmd, timeout=timeout)
+            except RuntimeError as e:
+                # whisper.cpp's DTW aborts when a decoding window has under about 160 ms of audio
+                if '--dtw' not in cmd:
+                    raise
+                logging.warning(f"{e}; transcribing {display_name} without DTW timing")
+                i = cmd.index('--dtw')
+                _run_whispercpp(cmd[:i] + cmd[i + 2:], timeout=timeout)
             with open(json_path, encoding='utf-8') as f:
                 data = json.load(f)
 
@@ -3241,6 +3353,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
     """
 
     try:
+        _check_translation_allowed(transcription_type, force_language.to_iso_639_1())
 
         # Check if the file is an audio file before trying to extract audio
         file_name, file_extension = os.path.splitext(file_path)
@@ -3250,6 +3363,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         display_name = os.path.basename(file_path)
 
         def local():
+            _check_model_can_translate(transcription_type, force_language.to_iso_639_1())
             start_model()
             if transcribe_backend == 'whispercpp':
                 # A chosen track arrives as WAV bytes; otherwise extract the default audio track.
@@ -3868,8 +3982,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
     if not force_language and should_whisper_detect_audio_language:
         detect_task = {'path': file_path, 'type': "detect_language"}
         detect_task.update(task_kwargs)
-        task_queue.put(detect_task)
-        return True
+        return task_queue.put(detect_task)
 
     task = {
         'path': file_path,
@@ -3879,8 +3992,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
     }
     task.update(task_kwargs)
 
-    task_queue.put(task)
-    return True
+    return task_queue.put(task)
 
 def restore_queue() -> int:
     """Queue again the file jobs saved before the last shutdown. Normal skip rules apply, so a file
@@ -4178,8 +4290,9 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
     for file_name in listing.files:
         subtitle_name, ext = os.path.splitext(file_name)
 
-        # Ensure the subtitle name starts with the video name
-        if not subtitle_name.startswith(video_name):
+        # The subtitle must belong to this video: the exact stem, or the stem followed by a dot.
+        # A bare startswith() would let "episode2.eng.srt" count for "episode.mkv".
+        if subtitle_name != video_name and not subtitle_name.startswith(video_name + "."):
             continue
 
         # Extract parts after video filename
@@ -5340,8 +5453,10 @@ def _probe_workers() -> int:
         logging.warning(f"Invalid PROBE_WORKERS={value!r}, using {default}")
         return default
 
-# How many files the prefetching walk may run ahead of the decision loop, per worker. Keeps the
-# probed-but-unused entries far below probe_cache.MEMO_SIZE so they are not evicted before use.
+# How many files the prefetching walk may run ahead of the decision loop, per worker, before it
+# reads the next directory. Keeps the probed-but-unused entries far below probe_cache.MEMO_SIZE so
+# they are not evicted before use. A directory is submitted whole, so a folder with more media
+# files than MEMO_SIZE can still evict some; those are probed again when the scan reaches them.
 _PROBE_LOOKAHEAD_PER_WORKER = 8
 
 def _walk_unskipped(path, onerror):
@@ -5353,12 +5468,58 @@ def _walk_unskipped(path, onerror):
             continue
         yield root, files
 
+class _ProbePrefetchPool:
+    """A few daemon threads that run speculative probes for one scan.
+
+    Not a ThreadPoolExecutor: Python joins those workers at interpreter exit, so one probe stuck
+    on an unresponsive share could hold up shutdown. shutdown() drops probes not yet started and
+    waits at most _SHUTDOWN_WAIT_SECONDS for running ones; a stuck probe is left to the process.
+    """
+    _SHUTDOWN_WAIT_SECONDS = 1.0
+
+    def __init__(self, workers):
+        self._jobs = queue.Queue()
+        self._threads = [threading.Thread(target=self._run, name=f"probe-prefetch-{i}", daemon=True)
+                         for i in range(workers)]
+        for thread in self._threads:
+            thread.start()
+
+    def _run(self):
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            fn, args, kwargs = job
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                # The decision loop probes the file again and reports the failure there.
+                pass
+
+    def submit(self, fn, *args, **kwargs):
+        self._jobs.put((fn, args, kwargs))
+
+    def shutdown(self):
+        while True:
+            try:
+                self._jobs.get_nowait()
+            except queue.Empty:
+                break
+        for _ in self._threads:
+            self._jobs.put(None)
+        deadline = time.monotonic() + self._SHUTDOWN_WAIT_SECONDS
+        for thread in self._threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in self._threads):
+            logging.debug("A prefetch probe is still running; it exits with the process")
+
 def _walk_with_prefetch(path, onerror, workers):
     """Yields (root, files) like _walk_unskipped and, with workers > 1, probes files ahead.
 
-    Probes for up to workers * _PROBE_LOOKAHEAD_PER_WORKER media files are submitted to a thread
-    pool before the consumer reaches them, so the cache is warm when the decision loop does. A
-    failed probe is simply not cached and the decision loop re-probes it.
+    Directories are read ahead until probes for workers * _PROBE_LOOKAHEAD_PER_WORKER media
+    files have been submitted to _ProbePrefetchPool, so the cache is warm when the decision loop
+    gets there. Each directory is submitted whole, because nothing resumes prefetching inside it
+    once it is yielded. A failed probe is simply not cached and the decision loop re-probes it.
     """
     walker = _walk_unskipped(path, onerror)
     if workers <= 1:
@@ -5368,7 +5529,7 @@ def _walk_with_prefetch(path, onerror, workers):
     window = workers * _PROBE_LOOKAHEAD_PER_WORKER
     pending = deque()  # (root, files, probes submitted) for directories walked but not yet yielded
     ahead = 0          # probes submitted for the directories in `pending`
-    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="probe-prefetch")
+    pool = _ProbePrefetchPool(workers)
     try:
         while True:
             # The len(pending) bound stops directories without media from being walked unboundedly.
@@ -5391,7 +5552,7 @@ def _walk_with_prefetch(path, onerror, workers):
             ahead -= submitted
             yield root, files
     finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+        pool.shutdown()
 
 def transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = LanguageCode.NONE):
     # The directory listing cache is only valid for the duration of one scan.
