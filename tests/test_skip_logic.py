@@ -355,3 +355,89 @@ class TestSkipStartupScan:
         scans, restores = self._run_startup(monkeypatch)
         assert scans == [(str(tmp_path),)], "lifespan must scan when SKIP_STARTUP_SCAN=False"
         assert restores == [1]
+
+
+class TestPlannedSubtitleRecheck:
+    """A job that waited in the queue runs the existing-subtitle check again before running."""
+
+    def test_true_when_exact_output_exists(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        video = tmp_path / "show.mkv"
+        video.touch()
+        open(subgen.name_subtitle(str(video), LanguageCode.ENGLISH), "w").close()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.ENGLISH, "transcribe") is True
+
+    def test_false_when_output_missing(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        video = tmp_path / "show.mkv"
+        video.touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.ENGLISH, "transcribe") is False
+
+    def test_false_when_setting_disabled(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", False)
+        video = tmp_path / "show.mkv"
+        video.touch()
+        open(subgen.name_subtitle(str(video), LanguageCode.ENGLISH), "w").close()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.ENGLISH, "transcribe") is False
+
+    def test_lrc_counts_for_audio_files(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "lrc_for_audio_files", True)
+        song = tmp_path / "song.mp3"
+        song.touch()
+        (tmp_path / "song.lrc").touch()
+        assert subgen._planned_subtitle_exists(str(song), LanguageCode.NONE, "transcribe") is True
+
+    def test_audio_file_without_lrc_still_checks_sidecars(self, monkeypatch, tmp_path):
+        # As at admission: no LRC yet, so check 4 still runs and an SRT covers the job.
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "lrc_for_audio_files", True)
+        song = tmp_path / "song.mp3"
+        song.touch()
+        (tmp_path / "song.en.srt").touch()
+        assert subgen._planned_subtitle_exists(str(song), LanguageCode.ENGLISH, "transcribe") is True
+
+    def test_any_sidecar_counts_when_language_unknown(self, monkeypatch, tmp_path):
+        # As at admission: with no known audio language, any subtitle for the video covers it.
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        video = tmp_path / "show.mkv"
+        video.touch()
+        (tmp_path / "show.en.srt").touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.NONE, "transcribe") is True
+
+    def test_sidecar_in_another_naming_counts(self, monkeypatch, tmp_path):
+        # The writer may name the file differently (e.g. from the detected language's code).
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "subtitle_language_naming_type", "ISO_639_2_B")
+        video = tmp_path / "show.mkv"
+        video.touch()
+        (tmp_path / "show.de.srt").touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.GERMAN, "transcribe") is True
+
+    def test_translate_job_ignores_source_language_sidecar(self, monkeypatch, tmp_path):
+        # Translate writes English, so a source-language SRT must not cover the queued job,
+        # even when the server has since switched to transcribe (a restored job keeps its mode).
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "transcribe_or_translate", "transcribe")
+        video = tmp_path / "show.mkv"
+        video.touch()
+        (tmp_path / "show.de.srt").touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.GERMAN, "translate") is False
+
+    def test_translate_job_counts_english_sidecar(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "transcribe_or_translate", "transcribe")
+        video = tmp_path / "show.mkv"
+        video.touch()
+        (tmp_path / "show.en.srt").touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.FRENCH, "translate") is True
+
+    def test_transcribe_job_counts_its_language_under_translate_server(self, monkeypatch, tmp_path):
+        # The reverse: a transcribe job restored on a server now set to translate still
+        # looks for its own language, not English.
+        monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+        monkeypatch.setattr(subgen, "transcribe_or_translate", "translate")
+        video = tmp_path / "show.mkv"
+        video.touch()
+        (tmp_path / "show.de.srt").touch()
+        assert subgen._planned_subtitle_exists(str(video), LanguageCode.GERMAN, "transcribe") is True

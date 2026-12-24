@@ -569,9 +569,13 @@ def transcription_worker():
             elif task_type == "asr":
                 asr_task_worker(task)
             else: # transcribe
-                gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'), job=task)
+                if _planned_subtitle_exists(task['path'], task['force_language'], task['transcribe_or_translate']):
+                    logging.info(f"Skipping {display_name}: a subtitle appeared while the job waited in the queue.")
+                else:
+                    gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'), job=task)
                 
                 # --- METADATA REFRESH LOGIC ---
+                # Also runs for a skipped job: the subtitle that appeared is new to the media server.
                 if 'plex_item_id' in task:
                     try:
                         logging.info(f"Refreshing Plex Metadata for item {task['plex_item_id']}")
@@ -4013,6 +4017,59 @@ def restore_queue() -> int:
         logging.info(f"Restored {queued} of {len(saved)} queued file(s) from the last run")
     return queued
 
+def _target_subtitle_exists(file_path: str, target_language: LanguageCode) -> bool:
+    """Check 4 of should_skip_file(): does a subtitle in the target language already exist?
+
+    Also used when a job is dequeued (_planned_subtitle_exists)."""
+    base_name = os.path.basename(file_path)
+    # When audio language is unknown but SUBTITLE_LANGUAGE_NAME is explicitly set, we know
+    # exactly what file we intend to write — skip the generic "any subtitle → skip" check
+    # and only look for the specifically named output below.
+    named_output_configured = subtitle_language_name and LanguageCode.is_valid_language(subtitle_language_name)
+    if not (target_language == LanguageCode.NONE and named_output_configured):
+        if subtitle_exists_in_language(file_path, target_language):
+            if target_language == LanguageCode.NONE:
+                logging.info(f"Skipping {base_name}: Subtitles already exist and audio language could not be detected from file metadata.")
+            else:
+                lang_name = target_language.to_name()
+                logging.info(f"Skipping {base_name}: Subtitles already exist in {lang_name}.")
+            return True
+
+    # Since SUBTITLE_LANGUAGE_NAME overrides the output filename, check if it exists in the folder.
+    if named_output_configured:
+        external_lang = LanguageCode.from_string(subtitle_language_name)
+        if has_external_subtitle_in_language(file_path, external_lang, recursion=True, only_match_subgen_subtitles=only_match_subgen_subtitles):
+            logging.info(f"Skipping {base_name}: Subtitles already exist in custom name '{subtitle_language_name}'.")
+            return True
+
+    # Check: Does the exact file Subgen intends to create already exist?
+    expected_output = name_subtitle(file_path, target_language)
+    if os.path.exists(expected_output):
+        logging.info(f"Skipping {base_name}: Generated subtitle '{os.path.basename(expected_output)}' already exists.")
+        return True
+    return False
+
+
+def _planned_subtitle_exists(file_path: str, language: LanguageCode, mode: str) -> bool:
+    """Has a subtitle covering this job appeared since it was admitted?
+
+    Workers can wait hours behind a backlog, so another tool or a previous run may have
+    written one in the meantime. Only while SKIP_IF_TARGET_SUBTITLES_EXIST is on, and only
+    the existing-subtitle checks of should_skip_file() (1 and 4) run again: the other skip
+    rules stay at admission so an explicit request is not second-guessed. mode is the job's own
+    transcribe_or_translate, which a restored job keeps even if the server setting changed.
+    """
+    if not skip_if_target_subtitle_exists:
+        return False
+    base_name, file_ext = os.path.splitext(os.path.basename(file_path))
+    if is_audio_file_extension(file_ext) and lrc_for_audio_files and \
+            os.path.exists(os.path.join(os.path.dirname(file_path), f"{base_name}.lrc")):
+        return True
+    if mode == 'translate':
+        language = LanguageCode.ENGLISH  # as in should_skip_file()
+    return _target_subtitle_exists(file_path, language)
+
+
 def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=None) -> bool:
     """
     Determines if subtitle generation should be skipped for a file.
@@ -4063,32 +4120,8 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
         return True
 
     # 4. Skip if a subtitle already exists in the target language.
-    if skip_if_target_subtitle_exists:
-        # When audio language is unknown but SUBTITLE_LANGUAGE_NAME is explicitly set, we know
-        # exactly what file we intend to write — skip the generic "any subtitle → skip" check
-        # and only look for the specifically named output below.
-        named_output_configured = subtitle_language_name and LanguageCode.is_valid_language(subtitle_language_name)
-        if not (target_language == LanguageCode.NONE and named_output_configured):
-            if subtitle_exists_in_language(file_path, target_language):
-                if target_language == LanguageCode.NONE:
-                    logging.info(f"Skipping {base_name}: Subtitles already exist and audio language could not be detected from file metadata.")
-                else:
-                    lang_name = target_language.to_name()
-                    logging.info(f"Skipping {base_name}: Subtitles already exist in {lang_name}.")
-                return True
-
-        # Since SUBTITLE_LANGUAGE_NAME overrides the output filename, check if it exists in the folder.
-        if named_output_configured:
-            external_lang = LanguageCode.from_string(subtitle_language_name)
-            if has_external_subtitle_in_language(file_path, external_lang, recursion=True, only_match_subgen_subtitles=only_match_subgen_subtitles):
-                logging.info(f"Skipping {base_name}: Subtitles already exist in custom name '{subtitle_language_name}'.")
-                return True
-
-        # Check: Does the exact file Subgen intends to create already exist?
-        expected_output = name_subtitle(file_path, target_language)
-        if os.path.exists(expected_output):
-            logging.info(f"Skipping {base_name}: Generated subtitle '{os.path.basename(expected_output)}' already exists.")
-            return True
+    if skip_if_target_subtitle_exists and _target_subtitle_exists(file_path, target_language):
+        return True
 
     # 5. Internal subtitle checks (grouped — both examine streams inside the container).
 
@@ -5604,6 +5637,17 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
     if monitor:
         _watch_folders(transcribe_folders)
         logging.info("Finished searching and queueing files for transcription. Now watching for new files.")
+
+    # /batch returns this summary: say why when nothing was queued (#353).
+    if not summary["queued"]:
+        if summary["errors"]:
+            summary["message"] = (f"Nothing was queued: {summary['errors']} path(s) were missing or unreadable. "
+                                  "The log names them.")
+        elif summary["files_found"]:
+            summary["message"] = ("Nothing was queued: the files found had no audio, aren't media files, "
+                                  "were already queued, or matched a skip rule.")
+        else:
+            summary["message"] = "No files found."
     return summary
 
 

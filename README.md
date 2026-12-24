@@ -399,6 +399,21 @@ touch "/tv/Some Show/Season 1/.subgen_skip"  # skips just that season
 
 > **Not sure why a file is being skipped?** Use the [Skip Logic Calculator](https://htmlpreview.github.io/?https://github.com/McCloudS/subgen/blob/main/docs/skip-logic-calculator.html) — configure your settings, describe what subtitle files and streams exist, and it shows exactly what triggered the skip.
 
+**How the skip checks are scoped** (in the order they run):
+
+| # | Check | What it looks at | Enabled by |
+|---|---|---|---|
+| 1 | Existing LRC | `<name>.lrc` next to an audio file | `LRC_FOR_AUDIO_FILES` |
+| 2 | Unknown audio language | no language tag on any audio track | `SKIP_UNKNOWN_LANGUAGE`, `SKIP_IF_NO_LANGUAGE_BUT_SUBTITLES_EXIST` |
+| 3 | Audio track targeting | audio track languages | `LIMIT_TO_PREFERRED_AUDIO_LANGUAGE`, `SKIP_IF_AUDIO_LANGUAGES` |
+| 4 | Target subtitle exists | embedded tracks, sidecars in the media folder and one level below, and the exact planned output path | `SKIP_IF_TARGET_SUBTITLES_EXIST` |
+| 5 | Embedded subtitle language | subtitle streams inside the container | `SKIP_IF_INTERNAL_SUBTITLES_LANGUAGE`, `SKIP_SUBTITLE_LANGUAGES` |
+| 6 | Named external subtitle | sidecars matching `SUBTITLE_LANGUAGE_NAME` | `SKIP_IF_EXTERNAL_SUBTITLES_EXIST` |
+
+`SKIP_ONLY_SUBGEN_SUBTITLES` narrows checks 4 and 6 to sidecar names containing `subgen` and turns off embedded coverage. `IGNORE_FORCED_SUBTITLES` excludes forced tracks and sidecars from all coverage checks. Sidecar matching requires the video's stem exactly or followed by a dot, so `episode2.eng.srt` never covers `episode.mkv`.
+
+**Restart, replay and markers:** saved file jobs are re-admitted on startup through the same rules, so a file that already has a matching subtitle is not transcribed again, and with `SKIP_IF_TARGET_SUBTITLES_EXIST` on, a job that waited in the queue runs checks 1 and 4 again just before transcribing, so a subtitle that appeared in the meantime is honored. `.subgen_skip` is a discovery-time filter for directory scans and the watcher; an explicit webhook, a single-file `/batch` request, or a restored job is honored.
+
 ### 📝 Subtitle Formatting & Preferences
 | Variable | Default | Description |
 |---|---|---|
