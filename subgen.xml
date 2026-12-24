@@ -32,8 +32,11 @@
     <WebUI>http://[IP]:[PORT:9000]/docs</WebUI>
     <TemplateURL>https://raw.githubusercontent.com/McCloudS/subgen/main/subgen.xml</TemplateURL>
     <Icon>https://raw.githubusercontent.com/McCloudS/subgen/main/icon.png</Icon>
-    <Date>2026-12-22</Date>
-    <Changes>### 2026-12-22
+    <Date>2026-12-24</Date>
+    <Changes>### 2026-12-24
+- Use TRANSCRIBE_OR_TRANSLATE=transcribe_only instead of a second setting
+
+### 2026-12-22
 - CPU image: default to medium-q8_0, and suggest a q8_0 model when picking the CPU image
 
 Choose the NVIDIA, Intel/AMD (Vulkan) or CPU image when installing. Whisper Model is now a dropdown, with Custom Model File for your own GGML file; added a Media path; Plex and Jellyfin tokens are masked. Now uses whisper.cpp. Models are kept in /subgen/models. Removed TRANSCRIBE_DEVICE, COMPUTE_TYPE, WORD_LEVEL_HIGHLIGHT and CUSTOM_REGROUP (no longer used).</Changes>
