@@ -157,7 +157,7 @@ Local subtitle writing, naming and media server refresh still run on your machin
 | MERMEOW_MODE | When Subgen uses mermeow |
 |---|---|
 | disabled | Never, even with a URL configured. This is the default. |
-| fallback | A local model load or inference raises an error. Silence and subtitle write errors do not trigger a paid request. |
+| fallback | A local model load or inference raises an error. This includes a translation the local model can't do (`large-v3-turbo` and `distil-*`), so each of those is sent to mermeow; set `TRANSCRIBE_OR_TRANSLATE=transcribe_only` to refuse translations instead. Silence and subtitle write errors do not trigger a paid request. |
 | overflow | At worker pickup, at least 10 other jobs are waiting, or this job waited 15 minutes. Set the wait to 0 to disable the timer. |
 | playback | Prioritize a newly queued playback item from Plex, Jellyfin, Emby or Tautulli. Enable playback processing in your webhook settings. Added items and future episodes stay local. |
 | cloud | Try hosted transcription first for file and ASR jobs. Local language detection, if enabled, still uses the local model. |
