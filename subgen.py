@@ -324,6 +324,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         stop_watching()
+        task_queue.save_soon()
         stop_whisper_servers()
 
 app = FastAPI(lifespan=lifespan)
@@ -411,8 +412,8 @@ def _persist_record(item: dict):
         return None
     rec = {}
     for k, v in item.items():
-        if k == "audio_tracks":
-            continue  # re-probed when the job is queued again
+        if k == "audio_tracks" or k.endswith("_token"):
+            continue  # re-probed when the job is queued again; tokens are re-read from settings
         if k == "force_language":
             v = v.to_iso_639_1() if isinstance(v, LanguageCode) and v else None
         if v is None or isinstance(v, (str, int, float, bool)):
@@ -434,10 +435,18 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_path = persist_path or None
         self._persisted = {}     # path -> record, in queue order
         self._persist_warned = False
-        # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
-        # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
+        self._persist_generation = 0
+        self._persist_saved_generation = 0
+        self._persist_delay = 1.0
+        self._persist_dirty = threading.Event()
+        self._persist_now = threading.Event()
+        self._persist_saved = threading.Condition(self._lock)
+        self._persist_writer = None
+        # Read the previous run's jobs now and keep them in _persisted until restore_queue() has
+        # handled each one, so a save before or during restore (watcher, HTTP request) keeps them.
+        # _persist_record also drops any token an older queue file still holds.
         self._saved = self._read_saved()
-        self._persisted = {r["path"]: dict(r) for r in self._saved}
+        self._persisted = {r["path"]: rec for r in self._saved if (rec := _persist_record(r))}
 
     def _read_saved(self) -> list:
         if not self._persist_path or not os.path.isfile(self._persist_path):
@@ -450,20 +459,55 @@ class DeduplicatedQueue(queue.PriorityQueue):
             return []
         return [r for r in saved if isinstance(r, dict) and r.get("path")]
 
-    def _save(self):
-        """Write the persisted jobs. Caller holds self._lock."""
+    def _schedule_save_locked(self):
         if not self._persist_path:
             return
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
-            tmp = self._persist_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(list(self._persisted.values()), f)
-            os.replace(tmp, self._persist_path)
-        except Exception as e:
-            if not self._persist_warned:
-                logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
-                self._persist_warned = True
+        self._persist_generation += 1
+        if self._persist_writer is None:
+            self._persist_writer = threading.Thread(target=self._write_loop, daemon=True, name="queue-file-writer")
+            self._persist_writer.start()
+        self._persist_dirty.set()
+
+    def _write_loop(self):
+        while True:
+            self._persist_dirty.wait()
+            # A crash can lose jobs queued during this one-second coalescing delay.
+            self._persist_now.wait(self._persist_delay)
+            self._persist_now.clear()
+            self._persist_dirty.clear()
+            with self._lock:
+                generation = self._persist_generation
+                records = list(self._persisted.values())
+            try:
+                # Disk I/O stays outside the queue lock so puts and completions keep moving.
+                os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
+                tmp = self._persist_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(records, f)
+                os.replace(tmp, self._persist_path)
+                with self._lock:
+                    self._persist_saved_generation = generation
+                    self._persist_warned = False
+                    self._persist_saved.notify_all()
+            except Exception as e:
+                with self._lock:
+                    if not self._persist_warned:
+                        logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
+                        self._persist_warned = True
+                self._persist_dirty.set()
+
+    def save_soon(self, timeout=1.0):
+        """Ask the writer to save now and wait up to timeout seconds. Returns whether the latest changes were saved."""
+        if not self._persist_path:
+            return False
+        with self._lock:
+            if self._persist_generation == self._persist_saved_generation:
+                return True
+            generation = self._persist_generation
+            self._persist_now.set()
+            return self._persist_saved.wait_for(
+                lambda: self._persist_saved_generation >= generation, timeout=timeout
+            )
 
     def put(self, item, block=True, timeout=None):
         with self._lock:
@@ -486,7 +530,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 rec = _persist_record(item) if self._persist_path else None
                 if rec is not None:
                     self._persisted[task_id] = rec
-                    self._save()
+                    self._schedule_save_locked()
                 return True
             return False
 
@@ -499,23 +543,28 @@ class DeduplicatedQueue(queue.PriorityQueue):
             self._processing.add(task_id)
         return item
 
-    def mark_done(self, item):
+    def mark_done(self, item, keep_record=False):
+        """keep_record: a follow-up job for the same path (detect, then transcribe) is put next and
+        replaces the saved record, so the file is never left without either job."""
         with self._lock:
             task_id = item["path"]
             self._processing.discard(task_id)
-            if self._persisted.pop(task_id, None) is not None:
-                self._save()
+            if not keep_record and self._persisted.pop(task_id, None) is not None:
+                self._schedule_save_locked()
 
     def take_saved(self) -> list:
-        """Return the jobs saved by a previous run, once, and drop them from the queue file."""
+        """Return the jobs saved by a previous run, once. Each stays in the queue file until it is
+        queued again or dropped with drop_saved(), so a stop partway through restore keeps the rest."""
         with self._lock:
             saved, self._saved = self._saved, []
-            for rec in saved:
-                task_id = rec["path"]
-                if task_id not in self._queued and task_id not in self._processing:
-                    self._persisted.pop(task_id, None)
-            self._save()  # rewrite with only what this run has queued so far
         return saved
+
+    def drop_saved(self, task_id):
+        """Remove a saved job that wasn't queued again, unless a newer job for the path is active."""
+        with self._lock:
+            if task_id not in self._queued and task_id not in self._processing \
+                    and self._persisted.pop(task_id, None) is not None:
+                self._schedule_save_locked()
 
     def is_idle(self):
         # unfinished_tasks only drops at task_done(), so it also covers a job that get() has
@@ -599,7 +648,7 @@ def transcription_worker():
             logging.error(f"Error processing task: {e}", exc_info=True)
         finally:
             if task:
-                task_queue.mark_done(task)
+                task_queue.mark_done(task, keep_record=bool(next_task))
 
                 # Now that the detect task is removed from processing, it's safe to queue the transcription
                 if next_task:
@@ -4004,11 +4053,17 @@ def restore_queue() -> int:
         rec.pop("type", None)
         ttype = rec.pop("transcribe_or_translate", None) or transcribe_or_translate
         lang = LanguageCode.from_string(rec.pop("force_language", None) or "")
+        # Tokens aren't saved: use the current settings, as a new webhook job would.
+        for server, token in (("plex", plextoken), ("jellyfin", jellyfintoken)):
+            if f"{server}_item_id" in rec:
+                rec[f"{server}_token"] = token
         try:
             if os.path.isfile(path) and gen_subtitles_queue(path, ttype, lang, **rec):
                 queued += 1
+                continue
         except Exception as e:
             logging.warning(f"Couldn't restore queued job {path}: {e}")
+        task_queue.drop_saved(path)
     if saved:
         logging.info(f"Restored {queued} of {len(saved)} queued file(s) from the last run")
     return queued
@@ -4603,10 +4658,10 @@ def get_jellyfin_admin(users):
     raise Exception("Unable to find administrator user in Jellyfin")
 
 def has_audio(file_path):
-    if not is_valid_path(file_path):
+    if not (has_video_extension(file_path) or has_audio_extension(file_path)):
         return False
 
-    if not (has_video_extension(file_path) or has_audio_extension(file_path)):
+    if not is_valid_path(file_path):
         return False
 
     facts = probe_cache.get_facts(file_path, ffmpeg.probe)
