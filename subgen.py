@@ -442,6 +442,8 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_now = threading.Event()
         self._persist_saved = threading.Condition(self._lock)
         self._persist_writer = None
+        # Totals since start, for /status.
+        self._counts = dict.fromkeys(("admitted", "joined", "completed", "saves", "save_failures"), 0)
         # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
         # that arrives first (watcher, HTTP request) saves the file with them still in it.
         self._saved = self._read_saved()
@@ -485,11 +487,13 @@ class DeduplicatedQueue(queue.PriorityQueue):
                     json.dump(records, f)
                 os.replace(tmp, self._persist_path)
                 with self._lock:
+                    self._counts["saves"] += 1
                     self._persist_saved_generation = generation
                     self._persist_warned = False
                     self._persist_saved.notify_all()
             except Exception as e:
                 with self._lock:
+                    self._counts["save_failures"] += 1
                     if not self._persist_warned:
                         logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
                         self._persist_warned = True
@@ -526,11 +530,14 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 self._seq += 1
                 super().put((priority, seq, item), block, timeout)
                 self._queued.add(task_id)
+                self._counts["admitted"] += 1
                 rec = _persist_record(item) if self._persist_path else None
                 if rec is not None:
                     self._persisted[task_id] = rec
                     self._schedule_save_locked()
                 return True
+            # Already queued or running: the caller joins that job.
+            self._counts["joined"] += 1
             return False
 
     def get(self, block=True, timeout=None):
@@ -546,6 +553,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self._lock:
             task_id = item["path"]
             self._processing.discard(task_id)
+            self._counts["completed"] += 1
             if self._persisted.pop(task_id, None) is not None:
                 self._schedule_save_locked()
 
@@ -568,10 +576,14 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self.mutex:
             return self.unfinished_tasks == 0
 
-    def is_active(self, task_id):
-        """Checks if a task_id is currently queued or processing."""
+    def is_active(self, task_id, joining=False):
+        """Checks if a task_id is currently queued or processing. joining=True counts a hit as a
+        join, for a caller that skips its own put() because the job already exists."""
         with self._lock:
-            return task_id in self._queued or task_id in self._processing
+            active = task_id in self._queued or task_id in self._processing
+            if active and joining:
+                self._counts["joined"] += 1
+            return active
 
     def get_queued_tasks(self):
         with self._lock:
@@ -580,6 +592,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
     def get_processing_tasks(self):
         with self._lock:
             return list(self._processing)
+
+    def counts(self):
+        with self._lock:
+            return dict(self._counts)
 
 # Start queue
 task_queue = DeduplicatedQueue(persist_path=queue_file)
@@ -1307,9 +1323,10 @@ def webui():
 @app.get("/status")
 def status():
     if transcribe_backend == 'whispercpp':
-        return {"version": f"Subgen {subgen_version}, whisper.cpp ({docker_status})"}
+        return {"version": f"Subgen {subgen_version}, whisper.cpp ({docker_status})", "queue": task_queue.counts()}
     import faster_whisper
-    return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})"}
+    return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})",
+            "queue": task_queue.counts()}
 
 @app.post("/tautulli")
 def receive_tautulli_webhook(
@@ -4006,7 +4023,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
     global task_queue
 
     # Check if this file is already in the queue or being processed
-    if task_queue.is_active(file_path):
+    if task_queue.is_active(file_path, joining=True):
         logging.debug(f"Ignored: {os.path.basename(file_path)} is already queued or processing.")
         return False
 

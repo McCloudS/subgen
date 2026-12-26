@@ -169,7 +169,7 @@ class TestIsIdle:
 class TestGenSubtitlesQueueReturn:
     def _patch_admission(self, monkeypatch, put_result):
         class FakeQueue:
-            def is_active(self, path):
+            def is_active(self, path, joining=False):
                 return False
 
             def put(self, item):
@@ -314,3 +314,39 @@ class TestPersistence:
         assert q.save_soon()
         restarted = DeduplicatedQueue(persist_path=str(f))
         assert restarted.take_saved()[0]["path"] == "/tv/last.mkv"
+
+
+class TestCounts:
+    def test_counts_jobs_joins_and_queue_file_saves(self, tmp_path):
+        q = DeduplicatedQueue(persist_path=str(tmp_path / "queue.json"))
+        assert q.put(_task("/tv/a.mkv"))
+        assert not q.put(_task("/tv/a.mkv"))       # joins the queued job
+        job = q.get(timeout=1)
+        assert not q.put(_task("/tv/a.mkv"))       # joins the running job
+        q.mark_done(job)
+        q.task_done()
+        assert q.save_soon()
+        counts = q.counts()
+        assert counts["saves"] >= 1
+        assert {k: v for k, v in counts.items() if k != "saves"} == {
+            "admitted": 1, "joined": 2, "completed": 1, "save_failures": 0}
+
+    def test_repeat_file_request_counts_as_joined(self, monkeypatch):
+        # The webhook and scan path returns before put() when the file is already active.
+        q = DeduplicatedQueue()
+        q.put(_task("/tv/a.mkv"))
+        q.get(timeout=1)                            # running, so the workers never see it
+        monkeypatch.setattr(subgen, "task_queue", q)
+        assert subgen.gen_subtitles_queue("/tv/a.mkv", "transcribe") is False
+        assert q.counts()["joined"] == 1
+        assert q.is_active("/tv/a.mkv") and q.counts()["joined"] == 1   # plain checks don't count
+
+    def test_counts_queue_file_save_failures(self, tmp_path):
+        blocker = tmp_path / "blocker"
+        blocker.write_text("")                      # a file where the queue file's folder should be
+        q = DeduplicatedQueue(persist_path=str(blocker / "queue.json"))
+        q.put(_task("/tv/a.mkv"))
+        assert q.save_soon(timeout=0.5) is False
+        counts = q.counts()
+        assert counts["saves"] == 0
+        assert counts["save_failures"] >= 1
