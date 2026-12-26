@@ -324,6 +324,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         stop_watching()
+        task_queue.save_soon()
         stop_whisper_servers()
 
 app = FastAPI(lifespan=lifespan)
@@ -434,8 +435,17 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_path = persist_path or None
         self._persisted = {}     # path -> record, in queue order
         self._persist_warned = False
+        self._persist_generation = 0
+        self._persist_saved_generation = 0
+        self._persist_delay = 1.0
+        self._persist_dirty = threading.Event()
+        self._persist_now = threading.Event()
+        self._persist_saved = threading.Condition(self._lock)
+        self._persist_writer = None
+        # Totals since start, for /status.
+        self._counts = dict.fromkeys(("admitted", "joined", "completed", "saves", "save_failures"), 0)
         # Read the previous run's jobs now and keep them in _persisted until take_saved(), so a put()
-        # that arrives first (watcher, HTTP request) rewrites the file with them still in it.
+        # that arrives first (watcher, HTTP request) saves the file with them still in it.
         self._saved = self._read_saved()
         self._persisted = {r["path"]: dict(r) for r in self._saved}
 
@@ -450,20 +460,57 @@ class DeduplicatedQueue(queue.PriorityQueue):
             return []
         return [r for r in saved if isinstance(r, dict) and r.get("path")]
 
-    def _save(self):
-        """Write the persisted jobs. Caller holds self._lock."""
+    def _schedule_save_locked(self):
         if not self._persist_path:
             return
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
-            tmp = self._persist_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(list(self._persisted.values()), f)
-            os.replace(tmp, self._persist_path)
-        except Exception as e:
-            if not self._persist_warned:
-                logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
-                self._persist_warned = True
+        self._persist_generation += 1
+        if self._persist_writer is None:
+            self._persist_writer = threading.Thread(target=self._write_loop, daemon=True, name="queue-file-writer")
+            self._persist_writer.start()
+        self._persist_dirty.set()
+
+    def _write_loop(self):
+        while True:
+            self._persist_dirty.wait()
+            # A crash can lose jobs queued during this one-second coalescing delay.
+            self._persist_now.wait(self._persist_delay)
+            self._persist_now.clear()
+            self._persist_dirty.clear()
+            with self._lock:
+                generation = self._persist_generation
+                records = list(self._persisted.values())
+            try:
+                # Disk I/O stays outside the queue lock so puts and completions keep moving.
+                os.makedirs(os.path.dirname(os.path.abspath(self._persist_path)), exist_ok=True)
+                tmp = self._persist_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(records, f)
+                os.replace(tmp, self._persist_path)
+                with self._lock:
+                    self._counts["saves"] += 1
+                    self._persist_saved_generation = generation
+                    self._persist_warned = False
+                    self._persist_saved.notify_all()
+            except Exception as e:
+                with self._lock:
+                    self._counts["save_failures"] += 1
+                    if not self._persist_warned:
+                        logging.warning(f"Can't save the queue to {self._persist_path} ({e}); queued files won't survive a restart")
+                        self._persist_warned = True
+                self._persist_dirty.set()
+
+    def save_soon(self, timeout=1.0):
+        """Ask the writer to save now and wait up to timeout seconds. Returns whether the latest changes were saved."""
+        if not self._persist_path:
+            return False
+        with self._lock:
+            if self._persist_generation == self._persist_saved_generation:
+                return True
+            generation = self._persist_generation
+            self._persist_now.set()
+            return self._persist_saved.wait_for(
+                lambda: self._persist_saved_generation >= generation, timeout=timeout
+            )
 
     def put(self, item, block=True, timeout=None):
         with self._lock:
@@ -483,11 +530,14 @@ class DeduplicatedQueue(queue.PriorityQueue):
                 self._seq += 1
                 super().put((priority, seq, item), block, timeout)
                 self._queued.add(task_id)
+                self._counts["admitted"] += 1
                 rec = _persist_record(item) if self._persist_path else None
                 if rec is not None:
                     self._persisted[task_id] = rec
-                    self._save()
+                    self._schedule_save_locked()
                 return True
+            # Already queued or running: the caller joins that job.
+            self._counts["joined"] += 1
             return False
 
     def get(self, block=True, timeout=None):
@@ -503,18 +553,21 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self._lock:
             task_id = item["path"]
             self._processing.discard(task_id)
+            self._counts["completed"] += 1
             if self._persisted.pop(task_id, None) is not None:
-                self._save()
+                self._schedule_save_locked()
 
     def take_saved(self) -> list:
         """Return the jobs saved by a previous run, once, and drop them from the queue file."""
         with self._lock:
             saved, self._saved = self._saved, []
+            changed = False
             for rec in saved:
                 task_id = rec["path"]
                 if task_id not in self._queued and task_id not in self._processing:
-                    self._persisted.pop(task_id, None)
-            self._save()  # rewrite with only what this run has queued so far
+                    changed |= self._persisted.pop(task_id, None) is not None
+            if changed:
+                self._schedule_save_locked()
         return saved
 
     def is_idle(self):
@@ -523,10 +576,14 @@ class DeduplicatedQueue(queue.PriorityQueue):
         with self.mutex:
             return self.unfinished_tasks == 0
 
-    def is_active(self, task_id):
-        """Checks if a task_id is currently queued or processing."""
+    def is_active(self, task_id, joining=False):
+        """Checks if a task_id is currently queued or processing. joining=True counts a hit as a
+        join, for a caller that skips its own put() because the job already exists."""
         with self._lock:
-            return task_id in self._queued or task_id in self._processing
+            active = task_id in self._queued or task_id in self._processing
+            if active and joining:
+                self._counts["joined"] += 1
+            return active
 
     def get_queued_tasks(self):
         with self._lock:
@@ -535,6 +592,10 @@ class DeduplicatedQueue(queue.PriorityQueue):
     def get_processing_tasks(self):
         with self._lock:
             return list(self._processing)
+
+    def counts(self):
+        with self._lock:
+            return dict(self._counts)
 
 # Start queue
 task_queue = DeduplicatedQueue(persist_path=queue_file)
@@ -1262,9 +1323,10 @@ def webui():
 @app.get("/status")
 def status():
     if transcribe_backend == 'whispercpp':
-        return {"version": f"Subgen {subgen_version}, whisper.cpp ({docker_status})"}
+        return {"version": f"Subgen {subgen_version}, whisper.cpp ({docker_status})", "queue": task_queue.counts()}
     import faster_whisper
-    return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})"}
+    return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})",
+            "queue": task_queue.counts()}
 
 @app.post("/tautulli")
 def receive_tautulli_webhook(
@@ -3961,7 +4023,7 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
     global task_queue
 
     # Check if this file is already in the queue or being processed
-    if task_queue.is_active(file_path):
+    if task_queue.is_active(file_path, joining=True):
         logging.debug(f"Ignored: {os.path.basename(file_path)} is already queued or processing.")
         return False
 
@@ -4603,10 +4665,10 @@ def get_jellyfin_admin(users):
     raise Exception("Unable to find administrator user in Jellyfin")
 
 def has_audio(file_path):
-    if not is_valid_path(file_path):
+    if not (has_video_extension(file_path) or has_audio_extension(file_path)):
         return False
 
-    if not (has_video_extension(file_path) or has_audio_extension(file_path)):
+    if not is_valid_path(file_path):
         return False
 
     facts = probe_cache.get_facts(file_path, ffmpeg.probe)

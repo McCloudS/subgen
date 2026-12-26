@@ -36,6 +36,17 @@ class TestStatus:
         resp = client.get("/status")
         assert "Subgen" in resp.json()["version"]
 
+    def test_reports_queue_counts(self, client, monkeypatch):
+        # Run the job through a fresh queue before the workers can see it.
+        q = subgen.DeduplicatedQueue()
+        q.put({"path": "upload-1", "type": "asr"})
+        q.put({"path": "upload-1", "type": "asr"})
+        q.mark_done(q.get(timeout=1))
+        q.task_done()
+        monkeypatch.setattr(subgen, "task_queue", q)
+        assert client.get("/status").json()["queue"] == {
+            "admitted": 1, "joined": 1, "completed": 1, "saves": 0, "save_failures": 0}
+
 
 # ---------------------------------------------------------------------------
 # GET on POST-only endpoints
