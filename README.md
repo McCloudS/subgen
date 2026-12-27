@@ -9,7 +9,7 @@
 <details>
 <summary><strong>Updates:</strong></summary>
 
-27 Dec 2026: New `COHERE_MODEL` setting (off by default): transcribe with Cohere Transcribe 2 instead of Whisper in 14 languages. On our 33 English test files it made fewer mistakes than `large-v3-turbo-q5_0` (13.2% vs 15.4% of words) and was faster. See [Cohere Transcribe](#cohere-transcribe).
+27 Dec 2026: New `COHERE_MODEL` setting (off by default): transcribe with Cohere Transcribe 2 instead of Whisper in 14 languages. On our 33 English test files it made fewer mistakes than `large-v3-turbo-q5_0` (13.3% vs 15.4% of words) and was faster. See [Cohere Transcribe](#cohere-transcribe).
 
 23 Dec 2026: A subtitle file now only counts for a video if its name is the video's name, optionally followed by a dot and more (`Movie.srt`, `Movie.en.srt`). Before, `episode2.en.srt` also counted for `episode.mkv`. Names without that dot, like `Movie English.srt` or `Movie-en.srt`, no longer count, so those videos may get new subtitles on the next scan; rename the files to `Movie.en.srt` to keep them skipped.  
 Also new: the log shows progress for whisper.cpp jobs, `WHISPER_CPP_DTW=True` times words more accurately after pauses (slower, off by default), and translations that `large-v3-turbo` and `distil-*` models can't do are refused instead of saving subtitles in the wrong language. `TRANSCRIBE_OR_TRANSLATE=transcribe_only` refuses all translations. Jellyfin webhooks can queue the next episode, season or series (`QUEUE_NEXT_EPISODE`, `QUEUE_SEASON`, `QUEUE_SERIES`).
@@ -472,8 +472,8 @@ The first 25 minutes of 33 English films and episodes on a Tesla P4, compared wi
 | Model | Words wrong | Speed | Video memory | Download |
 |---|---|---|---|---|
 | Whisper `large-v3-turbo-q5_0` | 15.4% | 29x real time | 1.0 GB | 0.5 GB |
-| `cohere-transcribe-2` | 13.2% | 47x | 3.2 GB | 2.3 GB |
-| `cohere-transcribe-2-nano` | 14.8% | 88x | 1.3 GB | 0.5 GB |
+| `cohere-transcribe-2` | 13.3% | 47x | 3.2 GB | 2.3 GB |
+| `cohere-transcribe-2-nano` | 15.0% | 88x | 1.3 GB | 0.5 GB |
 
 * whisper.cpp can't run these models, so subgen downloads [CrispASR](https://github.com/CrispStrobe/CrispASR) (a fork of whisper.cpp) to `MODEL_PATH` on first use and checks it against a fixed SHA-256. Nothing is downloaded while `COHERE_MODEL` is empty.
 * Both models use the `q8_0` version. Add `-f16`, `-q6_k`, `-q5_k`, `-q5_0` or `-q4_k` to a name for another one, e.g. `cohere-transcribe-2-q5_k`.
