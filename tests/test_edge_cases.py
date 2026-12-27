@@ -36,9 +36,14 @@ class TestSilentCues:
         assert [s["text"] for s in subgen._drop_silent_segments(segs, audio)] == ["Real dialogue."]
 
     def test_quiet_but_audible_speech_is_kept(self):
-        audio = wav([(4, 0.01)])  # about -43 dBFS: quiet dialogue, well above the -55 dBFS cut
-        segs = [{"start": 0.0, "end": 4.0, "text": "whispering"}]
-        assert subgen._drop_silent_segments(segs, audio) == segs
+        for amplitude in (0.01, 0.0015):  # about -43 and -60 dBFS; quiet film mixes have dialogue at both
+            audio = wav([(4, amplitude)])
+            segs = [{"start": 0.0, "end": 4.0, "text": "whispering"}]
+            assert subgen._drop_silent_segments(segs, audio) == segs
+
+    def test_near_silence_is_still_dropped(self):
+        audio = wav([(4, 0.0002)])  # about -77 dBFS
+        assert subgen._drop_silent_segments([{"start": 0.0, "end": 4.0, "text": "Thank you."}], audio) == []
 
     def test_non_wav_input_is_left_alone(self):
         segs = [{"start": 0.0, "end": 1.0, "text": "hi"}]

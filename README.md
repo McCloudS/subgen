@@ -9,6 +9,8 @@
 <details>
 <summary><strong>Updates:</strong></summary>
 
+27 Dec 2026: Fixed quiet dialogue going missing with whisper.cpp. The check that removes text Whisper invents over silence was too strict for films with a quiet mix.
+
 23 Dec 2026: A subtitle file now only counts for a video if its name is the video's name, optionally followed by a dot and more (`Movie.srt`, `Movie.en.srt`). Before, `episode2.en.srt` also counted for `episode.mkv`. Names without that dot, like `Movie English.srt` or `Movie-en.srt`, no longer count, so those videos may get new subtitles on the next scan; rename the files to `Movie.en.srt` to keep them skipped.  
 Also new: the log shows progress for whisper.cpp jobs, `WHISPER_CPP_DTW=True` times words more accurately after pauses (slower, off by default), and translations that `large-v3-turbo` and `distil-*` models can't do are refused instead of saving subtitles in the wrong language. `TRANSCRIBE_OR_TRANSLATE=transcribe_only` refuses all translations. Jellyfin webhooks can queue the next episode, season or series (`QUEUE_NEXT_EPISODE`, `QUEUE_SEASON`, `QUEUE_SERIES`).
 

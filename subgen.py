@@ -2979,7 +2979,9 @@ def detect_language_whispercpp(wav_bytes: bytes) -> str:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-_SILENCE_RMS = 10 ** (-55 / 20)  # -55 dBFS: far below any dialogue, above digital silence and hiss
+# -70 dBFS. Quiet film mixes have real dialogue well below -55 dBFS: on 36 films and episodes a -55 cut
+# removed 62 lines that were really said, 27 of them in one film; -70 removed one, already mistimed.
+_SILENCE_RMS = 10 ** (-70 / 20)
 
 
 def _wav_duration(audio_bytes: bytes) -> float:
