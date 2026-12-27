@@ -82,7 +82,7 @@ class TestFormatTranscription:
 
 def _finish_immediately(item, *a, **k):
     """Stand-in for task_queue.put: complete the task at once with RESULT."""
-    item["result_container"].set_result(RESULT)
+    subgen._publish_result(item["path"], RESULT)
     return True
 
 
@@ -131,9 +131,10 @@ class TestWorkerHandsBackResult:
         monkeypatch.setattr(subgen, "delete_model", lambda: None)
         monkeypatch.setattr(subgen, "_transcribe_whispercpp", lambda *a: subgen.TranscriptionResult(
             segments=list(RESULT.segments), language="en"))
-        box = subgen.TaskResult()
+        box = subgen._join_result("asr-x")
         subgen.asr_task_worker({"path": "asr-x", "task": "transcribe", "language": "en", "audio_content": b"RIFF....WAVE",
-                                "encode": True, "result_container": box})
+                                "encode": True})
+        subgen._leave_result("asr-x", box)
         assert box.error is None
         assert isinstance(box.result, subgen.TranscriptionResult)
 

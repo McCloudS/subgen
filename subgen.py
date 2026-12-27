@@ -351,6 +351,7 @@ class TaskResult:
         self.result = None
         self.error = None
         self.done = Event()
+        self.waiters = 0  # requests waiting on it; changed under task_results_lock
     
     def set_result(self, result):
         self.result = result
@@ -365,9 +366,39 @@ class TaskResult:
         return self.done.wait(timeout)
 
 # Dictionary to store task results keyed by task_id
-# Entries are cleaned up in /asr endpoint finally block to prevent unbounded growth
+# An entry lives while a request waits on it: the last waiter to leave removes it.
 task_results = {}
 task_results_lock = Lock()
+
+
+def _join_result(task_id) -> TaskResult:
+    """Wait on task_id's result with any other request already waiting on it."""
+    with task_results_lock:
+        task_result = task_results.setdefault(task_id, TaskResult())
+        task_result.waiters += 1
+        return task_result
+
+
+def _leave_result(task_id, task_result: TaskResult):
+    """Stop waiting. The last waiter removes the entry, unless a newer one has replaced it."""
+    with task_results_lock:
+        task_result.waiters -= 1
+        if task_result.waiters == 0 and task_results.get(task_id) is task_result:
+            del task_results[task_id]
+
+
+def _publish_result(task_id, result=None, error=None):
+    """Give a finished job's result (or error) to the requests waiting on task_id now. Looked up
+    at the end, not when the job was queued, so a request that joined later still gets it. The lock
+    is held until it is set, so a waiter leaving and a new one joining can't swap the entry between."""
+    with task_results_lock:
+        task_result = task_results.get(task_id)
+        if task_result is None:
+            return
+        if error is not None:
+            task_result.set_error(error)
+        else:
+            task_result.set_result(result)
 
 # ============================================================================
 # HASH GENERATION FOR DEDUPLICATION
@@ -1494,6 +1525,7 @@ async def asr(
     waits for that task to complete and returns the same result.
     """
     task_id = None
+    task_result = None
     
     try:
         # Unknown values are tolerated rather than rejected (main returned an error for an unknown task).
@@ -1537,10 +1569,7 @@ async def asr(
             logging.info(f"Forcing detected language to {force_detected_language_to}")
         
         # Create result container for this task
-        with task_results_lock:
-            if task_id not in task_results:
-                task_results[task_id] = TaskResult()
-            task_result = task_results[task_id]
+        task_result = _join_result(task_id)
         
         # Queue the ASR task
         asr_task_data = {
@@ -1554,7 +1583,6 @@ async def asr(
             'encode': encode,
             'output': output,
             'word_timestamps': word_timestamps,
-            'result_container': task_result,
         }
         
         # Try to queue (returns False if already queued/processing)
@@ -1592,11 +1620,8 @@ async def asr(
         return {"status": "error", "message": f"Error: {str(e)}"}
     finally:
         await audio_file.close()
-        # Clean up task_results entry after task completes
-        with task_results_lock:
-            if task_id in task_results:
-                del task_results[task_id]
-                logging.debug(f"Cleaned up task_results entry for {task_id}")
+        if task_result is not None:
+            _leave_result(task_id, task_result)
 
 _OPENAI_MEDIA_TYPES = {
     "json": "application/json",
@@ -1618,6 +1643,7 @@ async def openai_transcriptions(
 ):
     """OpenAI-compatible transcription endpoint (/v1/audio/transcriptions)."""
     task_id = None
+    task_result = None
     valid_formats = {"json", "text", "srt", "vtt", "verbose_json"}
     if response_format not in valid_formats:
         return {"error": f"response_format must be one of {sorted(valid_formats)}"}
@@ -1634,10 +1660,7 @@ async def openai_transcriptions(
         if force_detected_language_to:
             final_language = force_detected_language_to.to_iso_639_1()
 
-        with task_results_lock:
-            if task_id not in task_results:
-                task_results[task_id] = TaskResult()
-            task_result = task_results[task_id]
+        task_result = _join_result(task_id)
 
         asr_task_data = {
             'path': task_id,
@@ -1649,7 +1672,6 @@ async def openai_transcriptions(
             'audio_content': file_content,
             'encode': True,
             'word_timestamps': response_format == 'verbose_json',
-            'result_container': task_result,
         }
 
         if task_queue.put(asr_task_data):
@@ -1672,9 +1694,8 @@ async def openai_transcriptions(
         return {"error": str(e)}
     finally:
         await file.close()
-        with task_results_lock:
-            if task_id and task_id in task_results:
-                del task_results[task_id]
+        if task_result is not None:
+            _leave_result(task_id, task_result)
 
 
 @app.post("/v1/audio/translations")
@@ -1687,6 +1708,7 @@ async def openai_translations(
 ):
     """OpenAI-compatible translation endpoint (/v1/audio/translations). Always translates to English."""
     task_id = None
+    task_result = None
     valid_formats = {"json", "text", "srt", "vtt", "verbose_json"}
     if response_format not in valid_formats:
         return {"error": f"response_format must be one of {sorted(valid_formats)}"}
@@ -1699,10 +1721,7 @@ async def openai_translations(
         audio_hash = generate_audio_hash(file_content, "translate", None)
         task_id = f"oai-{audio_hash}"
 
-        with task_results_lock:
-            if task_id not in task_results:
-                task_results[task_id] = TaskResult()
-            task_result = task_results[task_id]
+        task_result = _join_result(task_id)
 
         asr_task_data = {
             'path': task_id,
@@ -1714,7 +1733,6 @@ async def openai_translations(
             'audio_content': file_content,
             'encode': True,
             'word_timestamps': response_format == 'verbose_json',
-            'result_container': task_result,
         }
 
         if task_queue.put(asr_task_data):
@@ -1737,9 +1755,8 @@ async def openai_translations(
         return {"error": str(e)}
     finally:
         await file.close()
-        with task_results_lock:
-            if task_id and task_id in task_results:
-                del task_results[task_id]
+        if task_result is not None:
+            _leave_result(task_id, task_result)
 
 
 # ============================================================================
@@ -1952,7 +1969,6 @@ def asr_task_worker(task_data: dict) -> None:
     """
     result = None
     task_id = task_data.get('path', 'unknown')
-    result_container = task_data.get('result_container')
     
     try:
         task = task_data['task']
@@ -2015,13 +2031,11 @@ def asr_task_worker(task_data: dict) -> None:
         appendLine(result)
 
         # Hand the transcription to the waiting request(s); each formats it as it asked.
-        if result_container:
-            result_container.set_result(result)
+        _publish_result(task_id, result)
 
     except Exception as e:
         logging.error(f"Error processing ASR (ID: {task_id}): {e}", exc_info=True)
-        if result_container: 
-            result_container.set_error(str(e))
+        _publish_result(task_id, error=str(e))
     
     finally:
         delete_model()
@@ -3453,9 +3467,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
 
         if not result.segments:
             logging.info(f"No speech found in {display_name}; no subtitle written.")
-            with task_results_lock:
-                if file_path in task_results:
-                    task_results[file_path].set_result(result)
+            _publish_result(file_path, result)
             return
 
         appendLine(result)
@@ -3475,16 +3487,12 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         send_completion_webhook(file_path, subtitle_file_path, output_language, transcription_type)
 
         # Provide the generated subtitle result to any waiting ASR endpoint requests
-        with task_results_lock:
-            if file_path in task_results:
-                task_results[file_path].set_result(result)
+        _publish_result(file_path, result)
 
     except Exception as e:
         logging.error(f"Error processing or transcribing {file_path} in {force_language}: {e}")
         # FIX: Inform waiting ASR endpoint requests of the error so they don't hang
-        with task_results_lock:
-            if file_path in task_results:
-                task_results[file_path].set_error(str(e))
+        _publish_result(file_path, error=str(e))
 
     finally:
         delete_model()

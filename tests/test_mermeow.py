@@ -91,8 +91,9 @@ def test_cloud_asr_skips_local_model(monkeypatch, provider):
     monkeypatch.setenv("MERMEOW_MODE", "cloud")
     start = Mock()
     monkeypatch.setattr(sg, "start_model", start)
-    result = Mock()
+    result = sg._join_result("upload")
     sg.asr_task_worker(dict(path="upload", audio_content=bytes(32000), encode=False,
-                            task="transcribe", language="en", result_container=result))
+                            task="transcribe", language="en"))
+    sg._leave_result("upload", result)
     start.assert_not_called()
-    assert result.set_result.call_args.args[0].language == "en"
+    assert result.result.language == "en"
