@@ -56,12 +56,14 @@ import json
 import logging
 import math
 import os
+import platform
 import queue
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -200,6 +202,10 @@ whisper_cpp_device = os.getenv('WHISPER_CPP_DEVICE', '').strip().lower()
 # Silero VAD model for whisper.cpp; auto-downloaded to MODEL_PATH when VAD_FILTER is on.
 whisper_cpp_vad_model = os.getenv('WHISPER_CPP_VAD_MODEL', '')
 vad_threshold = float(os.getenv('VAD_THRESHOLD', '0.5'))
+# Cohere Transcribe 2 for the languages it knows, run by CrispASR; Whisper does everything else. '' = off.
+cohere_model = os.getenv('COHERE_MODEL', '').strip()
+# A CrispASR binary to use instead of the build subgen downloads.
+crispasr_path = os.getenv('CRISPASR_PATH', '').strip()
 
 
 def resolve_transcribe_backend(requested: str, cli_path: str) -> str:
@@ -818,6 +824,7 @@ class TranscriptionResult:
     segments: list = field(default_factory=list)  # list of {"start", "end", "text"}
     language: str = ""
     quality: dict = None  # whisper.cpp only: per-job summary from _quality_report()
+    model: str = ""       # set when the model isn't WHISPER_MODEL (Cohere Transcribe)
 
 _SENTENCE_END     = re.compile(r'[.!?][\'")\]]*$')
 _ABBREV           = re.compile(r'^(?:Mr|Mrs|Ms|Dr|Prof|St|Ave|vs|etc|Jr|Sr|Lt|Sgt|Cpl|Pfc|Pvt|Cpt|Col|Gen|Adm|Rev|Hon|Gov|Sen|Rep|Pres|Mt|Ft|Dept|Assoc|Corp|Inc|Ltd|Co|Bros|Blvd|Rd|Ln|Pkwy|Sq|Bldg|Apt|Ste|No|Vol|Fig|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.$', re.IGNORECASE)
@@ -1322,7 +1329,7 @@ def appendLine(result):
         result.segments.append({
             "start": last["start"] + TIME_OFFSET,
             "end":   last["end"]   + TIME_OFFSET,
-            "text":  f"Transcribed by whisperAI with {transcribe_backend} ({whisper_model}) on {date_time_str}",
+            "text":  f"Transcribed by whisperAI with {transcribe_backend} ({result.model or whisper_model}) on {date_time_str}",
         })
 
 @app.get("/plex")
@@ -3031,8 +3038,288 @@ def _drop_silent_segments(segments: list, audio_bytes: bytes, display_name: str 
     return kept
 
 
+# ── Cohere Transcribe 2 (COHERE_MODEL) ───────────────────────────────────────
+# A transcription-only model for 14 languages, run by CrispASR (a whisper.cpp fork; whisper.cpp itself
+# doesn't support it). Whisper stays in charge of translation, language detection and every other
+# language, and takes over any job where Cohere fails.
+_COHERE_LANGUAGES = frozenset({'en', 'fr', 'de', 'it', 'es', 'pt', 'el', 'nl', 'pl', 'zh', 'ja', 'ko', 'vi', 'ar'})
+# WHISPER_MODEL-style name -> (GGUF file prefix, Hugging Face repo, pinned revision)
+_COHERE_MODELS = {
+    'cohere-transcribe-2': ('cohere-transcribe-2', 'cstr/cohere-transcribe-2.0-GGUF',
+                            '22225efed010d41d55c7b6e188111088fab07be4'),
+    'cohere-transcribe-2-nano': ('cohere-transcribe-2-nano', 'cstr/cohere-transcribe-2.0-nano-GGUF',
+                                 'e6ea048e799a67d0d41085ccb48d72f34a6aaecb'),
+}
+_COHERE_QUANTS = ('f16', 'q8_0', 'q6_k', 'q5_k', 'q5_0', 'q4_k')
+
+# CrispASR is downloaded on first use rather than shipped in every image. The checksums pin the exact files.
+_CRISPASR_VERSION = '0.8.61'
+_CRISPASR_URL = 'https://github.com/CrispStrobe/CrispASR/releases/download/v{version}/{name}.tar.gz'
+_CRISPASR_SHA256 = {
+    'crispasr-linux-x86_64-cuda':   '52f59ba938dffcf8283b050ab70e3c8825115ea0836395adce8754d528bb050d',
+    'crispasr-linux-x86_64-vulkan': '479b57c950200bd191a06682e1b08a46b99c21768c23bc0984a88ca9a20b33c3',
+    'crispasr-linux-x86_64':        'f1ada06d9b60820d5367df9b1b4f53aca3197000c2228821a9faa93cc8de474b',
+    'crispasr-linux-arm64':         'fb5bf3d8f1e7f31d6975a41fb6d03a27859d27018e195eee296d90b182ffa00c',
+}
+_COHERE_RETRY_SECONDS = 300  # after setup fails (no network, disk full), use Whisper for this long
+_cohere_setup_lock = Lock()
+_cohere_retry_at = 0.0
+_cohere_last_device = None
+_CRISPASR_DEVICE_RE = re.compile(r'cohere_v2: encoder .*backend (\S+)')
+
+
+def _is_arm64() -> bool:
+    return platform.machine().lower() in ('aarch64', 'arm64')
+
+
+def _cohere_model_file(name: str) -> tuple:
+    """(display name, GGUF file name, Hugging Face repo, revision) for a COHERE_MODEL value.
+
+    'auto' picks the 2B model with a GPU and the much smaller Nano on CPU. There is no GPU build of
+    CrispASR for arm64, so 'auto' is Nano there too."""
+    name = name.lower()
+    if name in ('auto', 'true', '1', 'yes', 'on'):
+        cpu = whisper_cpp_device == 'cpu' or os.getenv('GGML_BACKEND', '').lower() not in ('cuda', 'vulkan') or _is_arm64()
+        name = 'cohere-transcribe-2-nano' if cpu else 'cohere-transcribe-2'
+    base, quant = name, 'q8_0'
+    for q in _COHERE_QUANTS:
+        if name.endswith(f'-{q}'):
+            base, quant = name[:-len(q) - 1], q
+    if base not in _COHERE_MODELS:
+        raise ValueError(f"unknown COHERE_MODEL '{name}'. Use auto, {' or '.join(_COHERE_MODELS)}, optionally ending in "
+                         f"one of {', '.join('-' + q for q in _COHERE_QUANTS)}, or the path of a .gguf file")
+    prefix, repo, revision = _COHERE_MODELS[base]
+    return base, f'{prefix}-{quant}.gguf', repo, revision
+
+
+def _ensure_cohere_model() -> tuple:
+    """(display name, local path) of the Cohere model, downloading it if missing."""
+    if cohere_model.lower().endswith('.gguf'):
+        if not os.path.isfile(cohere_model):
+            raise FileNotFoundError(f"COHERE_MODEL file not found: {cohere_model}")
+        return os.path.splitext(os.path.basename(cohere_model))[0], cohere_model
+    name, filename, repo, revision = _cohere_model_file(cohere_model)
+    path = os.path.join(model_location, filename)
+    if not os.path.isfile(path):
+        os.makedirs(model_location, exist_ok=True)
+        logging.info(f"Cohere model not found at {path}; downloading {filename} from {repo} on HuggingFace...")
+        from huggingface_hub import hf_hub_download
+        path = hf_hub_download(repo_id=repo, filename=filename, revision=revision, local_dir=model_location)
+        logging.info(f"Cohere model downloaded to {path}")
+    return name, path
+
+
+def _crispasr_build() -> str:
+    """Name of the CrispASR release build for this machine, or '' when there is none."""
+    if not sys.platform.startswith('linux'):
+        return ''
+    if _is_arm64():
+        return 'crispasr-linux-arm64'
+    if platform.machine().lower() not in ('x86_64', 'amd64'):
+        return ''
+    backend = os.getenv('GGML_BACKEND', '').lower()
+    return f'crispasr-linux-x86_64-{backend}' if backend in ('cuda', 'vulkan') else 'crispasr-linux-x86_64'
+
+
+def _ensure_crispasr() -> str:
+    """Path to the crispasr binary: CRISPASR_PATH, one on PATH, or the pinned release build (downloaded once)."""
+    if crispasr_path or shutil.which('crispasr'):
+        found = shutil.which(crispasr_path or 'crispasr')
+        if not found:
+            raise FileNotFoundError(f"CRISPASR_PATH is not an executable file: {crispasr_path}")
+        return found
+    build = _crispasr_build()
+    if not build:
+        raise RuntimeError("there is no CrispASR download for this system; install CrispASR and set CRISPASR_PATH")
+    folder = os.path.join(model_location, f'{build}-{_CRISPASR_VERSION}')
+    binary = os.path.join(folder, 'crispasr')
+    if os.path.isfile(binary):
+        return binary
+
+    url = _CRISPASR_URL.format(version=_CRISPASR_VERSION, name=build)
+    logging.info(f"CrispASR {_CRISPASR_VERSION} (runs Cohere Transcribe) not found; downloading {url}")
+    os.makedirs(model_location, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix='.crispasr_', dir=model_location)  # same disk, so the final rename is atomic
+    try:
+        archive, digest = os.path.join(tmp, 'crispasr.tar.gz'), hashlib.sha256()
+        with requests.get(url, stream=True, timeout=60) as r, open(archive, 'wb') as f:
+            r.raise_for_status()
+            for chunk in r.iter_content(1 << 20):
+                digest.update(chunk)
+                f.write(chunk)
+        if digest.hexdigest() != _CRISPASR_SHA256[build]:
+            raise RuntimeError(f"checksum mismatch for {url}; not using the download")
+        with tarfile.open(archive) as tar:
+            tar.extractall(tmp, filter='data')
+        shutil.rmtree(folder, ignore_errors=True)  # a folder without the binary
+        os.rename(os.path.join(tmp, build), folder)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    logging.info(f"CrispASR installed in {folder}")
+    return binary
+
+
+def _cohere_setup():
+    """(crispasr path, model name, model path), or None while Cohere can't be set up."""
+    global _cohere_retry_at
+    with _cohere_setup_lock:
+        if time.monotonic() < _cohere_retry_at:
+            return None
+        try:
+            return (_ensure_crispasr(), *_ensure_cohere_model())
+        except Exception as e:
+            _cohere_retry_at = time.monotonic() + _COHERE_RETRY_SECONDS
+            logging.warning(f"Cohere Transcribe is not available ({e}). Using Whisper for the next "
+                            f"{_COHERE_RETRY_SECONDS // 60} minutes.")
+            return None
+
+
+def _detection_clip(audio_bytes: bytes) -> bytes:
+    """The part of a WAV to detect the language on (DETECT_LANGUAGE_OFFSET/LENGTH); other formats unchanged."""
+    if audio_bytes[:4] != b'RIFF':
+        return audio_bytes
+    try:
+        with wave.open(io.BytesIO(audio_bytes)) as wf:
+            rate, frame = wf.getframerate(), wf.getnchannels() * wf.getsampwidth()
+            pcm, params = wf.readframes(wf.getnframes()), wf.getparams()
+        length = detect_language_length * rate * frame
+        start = min(int(detect_language_offset) * rate * frame, max(0, len(pcm) - length))
+        out = io.BytesIO()
+        with wave.open(out, 'wb') as wf:
+            wf.setparams(params)
+            wf.writeframes(pcm[start:start + length])
+        return out.getvalue()
+    except Exception as e:
+        logging.debug(f"Could not cut a language detection clip ({e}); using the whole file")
+        return audio_bytes
+
+
+def _cohere_words(data: dict) -> list:
+    """Word dicts for split_segments() from CrispASR's full JSON."""
+    words = []
+    for seg in data.get('transcription', []):
+        for w in seg.get('words') or []:
+            text = w.get('text', '').strip()
+            if text:
+                start, end = w['offsets']['from'] / 1000.0, w['offsets']['to'] / 1000.0
+                words.append({'word': text, 'start': start, 'end': min(max(end, start), start + max_segment_secs)})
+    return words
+
+
+_CJK_SENTENCE_END = re.compile(r'[。！？!?…][」』）)"”]*$')
+_CJK_SOFT_BREAK = re.compile(r'[、，,；;：:]$')
+
+
+def _split_unspaced(words: list) -> list:
+    """Cues for Chinese and Japanese, where the words are single characters or short pieces and are written
+    without spaces. A line is half as many characters as MAX_LINE_LENGTH, since each is twice as wide."""
+    line = max(8, max_line_length // 2)
+
+    def text(ws):
+        return ''.join(w['word'] for w in ws)
+
+    def soft_cut(ws, limit):
+        """Words to put before a cut: up to the last comma in the second half of the limit, else all that fit."""
+        length = fit = best = 0
+        for i, w in enumerate(ws, 1):
+            length += len(w['word'])
+            if length > limit:
+                break
+            fit = i
+            if _CJK_SOFT_BREAK.search(w['word']) and length >= limit // 2:
+                best = i
+        return best or max(fit, 1)
+
+    units, cur = [], []
+    for w in words:
+        if cur and (w['start'] - cur[-1]['end'] >= gap_split_secs or w['start'] - cur[0]['start'] >= max_segment_secs):
+            units.append(cur)
+            cur = []
+        cur.append(w)
+        if _CJK_SENTENCE_END.search(w['word']):
+            units.append(cur)
+            cur = []
+    if cur:
+        units.append(cur)
+
+    segments = []
+    for unit in units:
+        while unit:
+            n = len(unit) if len(text(unit)) <= 2 * line else soft_cut(unit, 2 * line)
+            piece, unit = unit[:n], unit[n:]
+            body = text(piece)
+            if len(body) > line:
+                i = soft_cut(piece, line)
+                body = f"{text(piece[:i])}\n{text(piece[i:])}"
+            segments.append({'start': piece[0]['start'], 'end': min(piece[-1]['end'], piece[0]['start'] + max_segment_secs),
+                             'text': body})
+    _extend_short_cues(segments)
+    return segments
+
+
+def _run_crispasr(cli: str, model_path: str, audio_path: str, output_prefix: str, language: str, timeout: int) -> dict:
+    """Run CrispASR on one file and return its full JSON."""
+    global _cohere_last_device
+    cmd = [cli, '-m', model_path, '-f', audio_path, '-of', output_prefix, '-ojf', '-l', language,
+           '-t', str(whispercpp_threads())] + _whispercpp_device_args()
+    # Its libraries have the same names as whisper.cpp's, which ldconfig would find first.
+    folder = os.path.dirname(os.path.realpath(cli))
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(p for p in (folder, os.getenv('LD_LIBRARY_PATH', '')) if p))
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout, env=env)
+    match = _CRISPASR_DEVICE_RE.search(proc.stderr or '')
+    if match and match.group(1) != _cohere_last_device:
+        _cohere_last_device = match.group(1)
+        logging.info(f"Cohere Transcribe is running on {_cohere_last_device}")
+    if proc.returncode != 0:
+        raise RuntimeError(f"crispasr exited {proc.returncode}: {(proc.stderr or '').strip()[-500:]}")
+    with open(output_prefix + '.json', encoding='utf-8', errors='replace') as f:
+        return json.load(f)
+
+
+def _try_cohere(audio_bytes: bytes, task: str, language: str, display_name: str) -> tuple:
+    """(TranscriptionResult or None, language). None means Whisper should do this job: Cohere is off, doesn't
+    know the language, can't translate, or failed. The language comes back so it isn't detected twice."""
+    if not cohere_model or task != 'transcribe' or (language and language not in _COHERE_LANGUAGES):
+        return None, language
+    setup = _cohere_setup()
+    if setup is None:
+        return None, language
+    cli, name, model_path = setup
+    tmp_dir = tempfile.mkdtemp(prefix='subgen_cohere_')
+    try:
+        if not language:
+            # Cohere can guess the language but doesn't say which one it heard
+            language = detect_language_whispercpp(_detection_clip(audio_bytes))
+            logging.info(f"Detected language '{language}' for {display_name}")
+            if language not in _COHERE_LANGUAGES:
+                return None, language
+        audio_path = os.path.join(tmp_dir, 'audio.wav')
+        with open(audio_path, 'wb') as f:
+            f.write(audio_bytes)
+        logging.info(f"Cohere Transcribe: transcribing {display_name} with {name}")
+        data = _run_crispasr(cli, model_path, audio_path, os.path.join(tmp_dir, 'out'), language, max(asr_timeout, 3600))
+        words = _cohere_words(data)
+        if not words and any(seg.get('text', '').strip() for seg in data.get('transcription', [])):
+            raise RuntimeError("crispasr returned text without word times")
+        segments = _split_unspaced(words) if language in ('zh', 'ja') else split_segments(words, display_name)
+        # None of Whisper's other checks: Cohere stays quiet over silence and music
+        quality = _quality_report(segments, _wav_duration(audio_bytes), {}, display_name)
+        for seg in segments:
+            seg.pop('p', None)
+        return TranscriptionResult(segments=segments, language=language, quality=quality, model=name), language
+    except Exception as e:
+        logging.warning(f"Cohere Transcribe failed for {display_name} ({e}); using Whisper instead")
+        return None, language
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display_name: str) -> "TranscriptionResult":
     """Transcribe via whisper.cpp CLI subprocess. Returns a TranscriptionResult."""
+    cohere_result, language = _try_cohere(audio_bytes, task, language, display_name)
+    if cohere_result is not None:
+        return cohere_result
+
     model_path = _ensure_whispercpp_model()
 
     tmp_dir = tempfile.mkdtemp(prefix='subgen_wcp_')
@@ -5687,6 +5974,13 @@ if __name__ == "__main__":
         cli = shutil.which(whisper_cli_path) or whisper_cli_path
         reason = "auto: whisper-cli found" if os.getenv('TRANSCRIBE_BACKEND', 'auto').strip().lower() in ('', 'auto') else "TRANSCRIBE_BACKEND"
         logging.info(f"Backend: whisper.cpp ({reason}, {cli}), GPU: {whisper_cpp_device or 'auto'}, Model: {whisper_cpp_model or whisper_model}")
+        if cohere_model:
+            try:
+                name = os.path.basename(cohere_model) if cohere_model.lower().endswith('.gguf') else _cohere_model_file(cohere_model)[1]
+                logging.info(f"COHERE_MODEL: {name} transcribes {', '.join(sorted(_COHERE_LANGUAGES))}; "
+                             "Whisper does the other languages, language detection and translation")
+            except ValueError as e:
+                logging.warning(f"COHERE_MODEL is ignored: {e}")
         if whisper_cpp_server and _whisper_server_binary():
             keep = "kept loaded" if not clear_vram_on_complete else f"unloaded after {model_cleanup_delay}s idle (CLEAR_VRAM_ON_COMPLETE)"
             logging.info(f"WHISPER_CPP_SERVER: model loaded once in whisper-server ({_whisper_server_binary()}), {keep}")
