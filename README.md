@@ -9,6 +9,8 @@
 <details>
 <summary><strong>Updates:</strong></summary>
 
+27 Dec 2026: New `COHERE_MODEL` setting (off by default): transcribe with Cohere Transcribe 2 instead of Whisper in 14 languages. On our 33 English test files it made fewer mistakes than `large-v3-turbo-q5_0` (13.3% vs 15.4% of words) and was faster. See [Cohere Transcribe](#cohere-transcribe).
+
 27 Dec 2026: Fixed quiet dialogue going missing with whisper.cpp. The check that removes text Whisper invents over silence was too strict for films with a quiet mix.
 
 23 Dec 2026: A subtitle file now only counts for a video if its name is the video's name, optionally followed by a dot and more (`Movie.srt`, `Movie.en.srt`). Before, `episode2.en.srt` also counted for `episode.mkv`. Names without that dot, like `Movie English.srt` or `Movie-en.srt`, no longer count, so those videos may get new subtitles on the next scan; rename the files to `Movie.en.srt` to keep them skipped.  
@@ -351,6 +353,8 @@ whisper.cpp runs on NVIDIA (CUDA), AMD and Intel GPUs including integrated graph
 | `WHISPER_CPP_DEVICE` | *(auto)* | whisper.cpp uses a GPU automatically when it can see one. Set a GPU index (`0`, `1`, ...) to pick one, or `cpu` to force CPU. `TRANSCRIBE_DEVICE` only applies to faster-whisper. Check the log for `whisper.cpp is using GPU device: ...`. |
 | `WHISPER_CPP_VAD_MODEL` | *(auto)* | Silero VAD model for whisper.cpp, downloaded on first use (under 1 MB). Used by `HALLUCINATION_FILTER`'s speech check after transcription; whisper.cpp's own VAD stays disabled (see `VAD_FILTER`). |
 | `WHISPER_CPP_DTW` | `False` | Time words with whisper.cpp's DTW alignment instead of its default estimate. Subtitles start closer to the speech, mostly after pauses filled with music or noise, where the estimate can start a line seconds early. Transcription takes longer and uses more memory, because DTW turns flash attention off. Works with the standard Whisper models and their quantized versions, recognised by file name (`ggml-<model>.bin`, `ggml-<model>-q5_0.bin`). Others, such as `distil-*` or your own `WHISPER_CPP_MODEL` under another name, keep the default timing and log a warning. |
+| `COHERE_MODEL` | *(off)* | Transcribe with Cohere Transcribe 2 instead of Whisper, in the languages it knows. `auto` picks `cohere-transcribe-2` on an NVIDIA, Intel or AMD GPU and the smaller `cohere-transcribe-2-nano` on CPU and arm64; or name one, or give the path of a `.gguf` file. Needs the whisper.cpp backend. See [Cohere Transcribe](#cohere-transcribe). |
+| `CRISPASR_PATH` | *(downloaded)* | Path to your own `crispasr` binary, which runs `COHERE_MODEL`. If unset, subgen uses the one on `PATH`, or downloads a pinned release to `MODEL_PATH` (Linux only). |
 | `VAD_THRESHOLD` | `0.5` | Speech probability threshold for whisper.cpp VAD (currently disabled). |
 
 ### ⚡ Processing Triggers & Queuing
@@ -458,6 +462,26 @@ Set `WHISPER_MODEL` to one of these names. With whisper.cpp, subgen downloads th
 * Add `.en` for English-only versions of `medium`, `small`, `base` and `tiny` (e.g. `small.en`, `base.en-q5_1`). They are slightly better at English but can't detect or transcribe other languages.
 * Quantized names (`-q5_0`, `-q8_0`, `-q5_1`) are whisper.cpp only. faster-whisper accepts the plain names (`large-v3`, `large-v3-turbo`, `distil-large-v3`, `medium`, ...) and sets precision with `COMPUTE_TYPE` instead.
 * An unknown name stops subgen with an error that tells you to set `WHISPER_CPP_MODEL`.
+
+### Cohere Transcribe
+
+Set `COHERE_MODEL=auto` to transcribe with [Cohere Transcribe 2](https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF) instead of Whisper. It knows English, French, German, Italian, Spanish, Portuguese, Greek, Dutch, Polish, Chinese, Japanese, Korean, Vietnamese and Arabic.
+
+Whisper still does everything else, so keep `WHISPER_MODEL` set: translation, language detection, other languages, and any file where Cohere fails.
+
+The first 25 minutes of 33 English films and episodes on a Tesla P4, compared with each file's own subtitles:
+
+| Model | Words wrong | Speed | Video memory | Download |
+|---|---|---|---|---|
+| Whisper `large-v3-turbo-q5_0` | 15.4% | 29x real time | 1.0 GB | 0.5 GB |
+| `cohere-transcribe-2` | 13.3% | 47x | 3.2 GB | 2.3 GB |
+| `cohere-transcribe-2-nano` | 15.0% | 88x | 1.3 GB | 0.5 GB |
+
+* whisper.cpp can't run these models, so subgen downloads [CrispASR](https://github.com/CrispStrobe/CrispASR) (a fork of whisper.cpp) to `MODEL_PATH` on first use and checks it against a fixed SHA-256. Nothing is downloaded while `COHERE_MODEL` is empty.
+* Both models use the `q8_0` version. Add `-f16`, `-q6_k`, `-q5_k`, `-q5_0` or `-q4_k` to a name for another one, e.g. `cohere-transcribe-2-q5_k`.
+* Each file loads the model again, and the log doesn't show progress. If language detection runs first, Whisper stays loaded beside Cohere until it has been idle for `MODEL_CLEANUP_DELAY` seconds, so allow memory for both.
+* Tested on NVIDIA and on CPU. The Vulkan (Intel/AMD) and arm64 versions haven't been tested yet.
+* `SHOW_IN_SUBNAME_MODEL` still puts the Whisper model in the file name. `APPEND` names the model that was used.
 
 ---
 
