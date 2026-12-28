@@ -9,7 +9,8 @@
 <details>
 <summary><strong>Updates:</strong></summary>
 
-27 Dec 2026: New `COHERE_MODEL` setting (off by default): transcribe with Cohere Transcribe 2 instead of Whisper in 14 languages. On our 33 English test files it made fewer mistakes than `large-v3-turbo-q5_0` (13.3% vs 15.4% of words) and was faster. See [Cohere Transcribe](#cohere-transcribe).
+27 Dec 2026: New `COHERE_MODEL` setting (off by default): transcribe with Cohere Transcribe 2 instead of Whisper in 14 languages. On our 33 English test files it made fewer mistakes than `large-v3-turbo-q5_0` (13.3% vs 15.4% of words) and was faster. See [Cohere Transcribe](#cohere-transcribe).  
+Queue changes, mostly by [ngallodev](https://github.com/ngallodev): with `SKIP_IF_TARGET_SUBTITLES_EXIST` on, a job that waited in the queue is skipped if its subtitle appeared in the meantime; `/batch` says why nothing was queued; `/status` shows queue totals; `docker stop` lets subgen save its queue; Plex and Jellyfin tokens are no longer written to the queue file; and uploads no longer hang when they join a job that is just finishing.
 
 27 Dec 2026: Fixed quiet dialogue going missing with whisper.cpp. The check that removes text Whisper invents over silence was too strict for films with a quiet mix.
 
