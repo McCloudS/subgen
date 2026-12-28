@@ -61,9 +61,9 @@ def _asr(monkeypatch, task="translate"):
     monkeypatch.setattr(subgen, "_transcribe_whispercpp", transcribe)
     monkeypatch.setattr(subgen, "start_model", start)
     monkeypatch.setattr(subgen, "delete_model", MagicMock())
-    result = subgen.TaskResult()
-    subgen.asr_task_worker({"path": "x", "task": task, "language": "ja", "audio_content": bytes(3200), "encode": False,
-                            "result_container": result})
+    result = subgen._join_result("x")
+    subgen.asr_task_worker({"path": "x", "task": task, "language": "ja", "audio_content": bytes(3200), "encode": False})
+    subgen._leave_result("x", result)
     return result, transcribe, start
 
 

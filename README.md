@@ -9,6 +9,9 @@
 <details>
 <summary><strong>Updates:</strong></summary>
 
+27 Dec 2026: New `COHERE_MODEL` setting (off by default): transcribe with Cohere Transcribe 2 instead of Whisper in 14 languages. On our 33 English test files it made fewer mistakes than `large-v3-turbo-q5_0` (13.3% vs 15.4% of words) and was faster. See [Cohere Transcribe](#cohere-transcribe).  
+Queue changes, mostly by [ngallodev](https://github.com/ngallodev): with `SKIP_IF_TARGET_SUBTITLES_EXIST` on, a job that waited in the queue is skipped if its subtitle appeared in the meantime; `/batch` says why nothing was queued; `/status` shows queue totals; `docker stop` lets subgen save its queue; Plex and Jellyfin tokens are no longer written to the queue file; and uploads no longer hang when they join a job that is just finishing.
+
 27 Dec 2026: Fixed quiet dialogue going missing with whisper.cpp. The check that removes text Whisper invents over silence was too strict for films with a quiet mix.
 
 23 Dec 2026: A subtitle file now only counts for a video if its name is the video's name, optionally followed by a dot and more (`Movie.srt`, `Movie.en.srt`). Before, `episode2.en.srt` also counted for `episode.mkv`. Names without that dot, like `Movie English.srt` or `Movie-en.srt`, no longer count, so those videos may get new subtitles on the next scan; rename the files to `Movie.en.srt` to keep them skipped.  
@@ -351,6 +354,8 @@ whisper.cpp runs on NVIDIA (CUDA), AMD and Intel GPUs including integrated graph
 | `WHISPER_CPP_DEVICE` | *(auto)* | whisper.cpp uses a GPU automatically when it can see one. Set a GPU index (`0`, `1`, ...) to pick one, or `cpu` to force CPU. `TRANSCRIBE_DEVICE` only applies to faster-whisper. Check the log for `whisper.cpp is using GPU device: ...`. |
 | `WHISPER_CPP_VAD_MODEL` | *(auto)* | Silero VAD model for whisper.cpp, downloaded on first use (under 1 MB). Used by `HALLUCINATION_FILTER`'s speech check after transcription; whisper.cpp's own VAD stays disabled (see `VAD_FILTER`). |
 | `WHISPER_CPP_DTW` | `False` | Time words with whisper.cpp's DTW alignment instead of its default estimate. Subtitles start closer to the speech, mostly after pauses filled with music or noise, where the estimate can start a line seconds early. Transcription takes longer and uses more memory, because DTW turns flash attention off. Works with the standard Whisper models and their quantized versions, recognised by file name (`ggml-<model>.bin`, `ggml-<model>-q5_0.bin`). Others, such as `distil-*` or your own `WHISPER_CPP_MODEL` under another name, keep the default timing and log a warning. |
+| `COHERE_MODEL` | *(off)* | Transcribe with Cohere Transcribe 2 instead of Whisper, in the languages it knows. `auto` picks `cohere-transcribe-2` on an NVIDIA, Intel or AMD GPU and the smaller `cohere-transcribe-2-nano` on CPU and arm64; both as `q8_0`. To choose the model and quantization yourself, name it, e.g. `cohere-transcribe-2-q5_k` or `cohere-transcribe-2-nano-q4_k`, or give the path of a `.gguf` file. Needs the whisper.cpp backend. See [Cohere Transcribe](#cohere-transcribe). |
+| `CRISPASR_PATH` | *(downloaded)* | Path to your own `crispasr` binary, which runs `COHERE_MODEL`. If unset, subgen uses the one on `PATH`, or downloads a pinned release to `MODEL_PATH` (Linux only). |
 | `VAD_THRESHOLD` | `0.5` | Speech probability threshold for whisper.cpp VAD (currently disabled). |
 
 ### ⚡ Processing Triggers & Queuing
@@ -364,7 +369,7 @@ whisper.cpp runs on NVIDIA (CUDA), AMD and Intel GPUs including integrated graph
 | `SKIP_STARTUP_SCAN` | `False` | Skips the startup scan of `TRANSCRIBE_FOLDERS` entirely. Subgen will still watch for new files if `MONITOR` is enabled, but won't iterate existing files on start. Useful if your library is already subtitled and you only want to catch newly added files. |
 | `WATCH_MODE` | `auto` | `auto` uses filesystem events only on known local filesystems (ext2/3/4, XFS, Btrfs, ZFS, F2FS, JFS, ReiserFS, bcachefs, tmpfs). It polls network shares, FUSE (including Unraid `/mnt/user`), Docker Desktop mounts, and unknown filesystems. A root with a non-local submount or a symlinked folder also polls, since events don't follow symlinks (a symlinked folder created after the watch starts isn't covered in `events` mode). It also polls a folder with too many subfolders for the inotify watch limit (over half of `fs.inotify.max_user_watches`, shared by all event-watched roots). If a tree grows past the limit while Subgen runs, Subgen switches it to polling and reports the files already in the folders that couldn't be watched; it goes back to events after a restart only if the limit allows. `events` forces the platform's native observer and `poll` always polls. Polling checks folders, not files: each check lists one folder and compares it with the last listing. A folder that just changed is checked again after a second; a quiet one waits longer each time, up to 30 seconds (longer on trees with more than 1,500 folders, to stay within 50 folder checks a second per tree). So polling doesn't see a file rewritten in place under the same name, or a file that grows again after it was queued; give a writer that pauses longer than `WATCH_SETTLE_SECONDS` a temporary name until it finishes. If the event watch fails to start, including when an inotify limit is reached, Subgen logs a warning and polls that folder. |
 | `WATCH_SETTLE_SECONDS` | `15` | How long a new or changed media file must stop growing before the watcher queues it; raise it for slow network shares. A file that the program writing it still has locked (Windows does this while it copies to a Samba share) waits another window. Invalid or non-positive values log a warning and use the default. |
-| `QUEUE_FILE` | `MODEL_PATH/subgen_queue.json` | Where queued file jobs (folder scans and Plex, Jellyfin, Emby and Tautulli webhooks) are saved, so they resume after a restart. Uploads from Bazarr aren't saved; Bazarr retries those itself. Set to an empty value to keep the queue in memory only. |
+| `QUEUE_FILE` | `MODEL_PATH/subgen_queue.json` | Where queued file jobs (folder scans and Plex, Jellyfin, Emby and Tautulli webhooks) are saved, so they resume after a restart. Writes are coalesced for about one second, so a crash can lose jobs added during that interval; folder jobs return on the next scan, but webhook jobs may not. Uploads from Bazarr aren't saved; Bazarr retries those itself. Plex and Jellyfin tokens aren't saved either; restored jobs use the current `PLEX_TOKEN` and `JELLYFIN_TOKEN`. Set to an empty value to keep the queue in memory only. `/status` shows totals since start under `queue`: `admitted` (jobs queued), `joined` (requests for a file or upload already queued or running, which share that job), `completed` (jobs finished, including failed ones), `saves` and `save_failures` (queue file writes; a failed write is retried every second, and each try counts). |
 | `QUEUE_NEXT_EPISODE` | `False` | Auto-queues the *next* episode when Plex or Jellyfin triggers Subgen. Previously `PLEX_QUEUE_NEXT_EPISODE`, which still works. |
 | `QUEUE_SEASON` | `False` | Auto-queues the *entire remaining season* when Plex or Jellyfin triggers Subgen. Takes precedence over `QUEUE_SERIES`. Previously `PLEX_QUEUE_SEASON`, which still works. |
 | `QUEUE_SERIES` | `False` | Auto-queues the *entire remaining series* when Plex or Jellyfin triggers Subgen. Previously `PLEX_QUEUE_SERIES`, which still works. |
@@ -400,6 +405,21 @@ touch "/tv/Some Show/Season 1/.subgen_skip"  # skips just that season
 | `PROBE_WORKERS` | `min(4, usable CPUs)` | Threads that run ffprobe ahead of the startup scan (`TRANSCRIBE_FOLDERS`, `/batch`) so the sequential skip checks find each file's probe result already cached. Before reading the next folder, the scan looks ahead at most 8 files per worker; a folder's files are always submitted together. `1` or `0` disables prefetching. With `MONITOR=True` it is also how many files the watcher checks at once when several finish copying together (at least one). Lower it on slow spinning disks or network mounts if scans contend with transcription. Invalid values log a warning and use the default. Skip decisions are not affected. |
 
 > **Not sure why a file is being skipped?** Use the [Skip Logic Calculator](https://htmlpreview.github.io/?https://github.com/McCloudS/subgen/blob/main/docs/skip-logic-calculator.html) — configure your settings, describe what subtitle files and streams exist, and it shows exactly what triggered the skip.
+
+**How the skip checks are scoped** (in the order they run):
+
+| # | Check | What it looks at | Enabled by |
+|---|---|---|---|
+| 1 | Existing LRC | `<name>.lrc` next to an audio file | `LRC_FOR_AUDIO_FILES` |
+| 2 | Unknown audio language | no language tag on any audio track | `SKIP_UNKNOWN_LANGUAGE`, `SKIP_IF_NO_LANGUAGE_BUT_SUBTITLES_EXIST` |
+| 3 | Audio track targeting | audio track languages | `LIMIT_TO_PREFERRED_AUDIO_LANGUAGE`, `SKIP_IF_AUDIO_LANGUAGES` |
+| 4 | Target subtitle exists | embedded tracks, sidecars in the media folder and one level below, and the exact planned output path | `SKIP_IF_TARGET_SUBTITLES_EXIST` |
+| 5 | Embedded subtitle language | subtitle streams inside the container | `SKIP_IF_INTERNAL_SUBTITLES_LANGUAGE`, `SKIP_SUBTITLE_LANGUAGES` |
+| 6 | Named external subtitle | sidecars matching `SUBTITLE_LANGUAGE_NAME` | `SKIP_IF_EXTERNAL_SUBTITLES_EXIST` |
+
+`SKIP_ONLY_SUBGEN_SUBTITLES` narrows checks 4 and 6 to sidecar names containing `subgen` and turns off embedded coverage. `IGNORE_FORCED_SUBTITLES` excludes forced tracks and sidecars from all coverage checks. Sidecar matching requires the video's stem exactly or followed by a dot, so `episode2.eng.srt` never covers `episode.mkv`.
+
+**Restart, replay and markers:** saved file jobs are re-admitted on startup through the same rules, so a file that already has a matching subtitle is not transcribed again, and with `SKIP_IF_TARGET_SUBTITLES_EXIST` on, a job that waited in the queue runs checks 1 and 4 again just before transcribing, so a subtitle that appeared in the meantime is honored (unless an `/asr` upload with `video_file` is waiting on the job, which always runs). `.subgen_skip` is a discovery-time filter for directory scans and the watcher; an explicit webhook, a single-file `/batch` request, or a restored job is honored.
 
 ### 📝 Subtitle Formatting & Preferences
 | Variable | Default | Description |
@@ -458,6 +478,29 @@ Set `WHISPER_MODEL` to one of these names. With whisper.cpp, subgen downloads th
 * Add `.en` for English-only versions of `medium`, `small`, `base` and `tiny` (e.g. `small.en`, `base.en-q5_1`). They are slightly better at English but can't detect or transcribe other languages.
 * Quantized names (`-q5_0`, `-q8_0`, `-q5_1`) are whisper.cpp only. faster-whisper accepts the plain names (`large-v3`, `large-v3-turbo`, `distil-large-v3`, `medium`, ...) and sets precision with `COMPUTE_TYPE` instead.
 * An unknown name stops subgen with an error that tells you to set `WHISPER_CPP_MODEL`.
+
+### Cohere Transcribe
+
+Set `COHERE_MODEL=auto` to transcribe with [Cohere Transcribe 2](https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF) instead of Whisper. It knows English, French, German, Italian, Spanish, Portuguese, Greek, Dutch, Polish, Chinese, Japanese, Korean, Vietnamese and Arabic.
+
+Whisper still does everything else, so keep `WHISPER_MODEL` set: translation, language detection, other languages, and any file where Cohere fails.
+
+The first 25 minutes of 33 English films and episodes on a Tesla P4, compared with each file's own subtitles:
+
+| Model | Words wrong | Speed | Video memory | Download |
+|---|---|---|---|---|
+| Whisper `large-v3-turbo-q5_0` | 15.4% | 29x real time | 1.0 GB | 0.5 GB |
+| `cohere-transcribe-2` | 13.3% | 47x | 3.2 GB | 2.3 GB |
+| `cohere-transcribe-2-nano` | 15.0% | 88x | 1.3 GB | 0.5 GB |
+
+* whisper.cpp can't run these models, so subgen downloads [CrispASR](https://github.com/CrispStrobe/CrispASR) (a fork of whisper.cpp) to `MODEL_PATH` on first use and checks it against a fixed SHA-256. Nothing is downloaded while `COHERE_MODEL` is empty.
+* `auto`, and a name without a quantization, use `q8_0`, the one tested here. Add `-f16`, `-q6_k`, `-q5_k`, `-q5_0` or `-q4_k` to a name for another one, e.g. `COHERE_MODEL=cohere-transcribe-2-q5_k` (1.5 GB instead of 2.3 GB).
+* The model stays loaded between jobs and unloads after `MODEL_CLEANUP_DELAY` seconds idle. With `CLEAR_VRAM_ON_COMPLETE=False` it loads at startup and stays loaded; Whisper then loads only when a job needs it, and still unloads when idle.
+* Cohere runs one file at a time, whatever `CONCURRENT_TRANSCRIPTIONS` is: two at once took as long as one after the other, with twice the memory. Other files wait for their turn. Allow memory for one Cohere and one Whisper model, since language detection can load Whisper beside it. If Cohere runs out of memory, subgen unloads an idle Whisper and tries again.
+* With `WHISPER_CPP_SERVER=False`, and for files longer than about 4.5 hours, Cohere loads for each file instead. The log doesn't show progress for Cohere jobs.
+* **On integrated graphics**, Cohere works and is about three times as fast as Whisper there, but a fast CPU can beat both. On a Core Ultra 7 270K, a 5-minute clip ran at 2x real time with Whisper `large-v3-turbo-q5_0`, 6x with `cohere-transcribe-2` and 10x with Nano on the iGPU, and at 17x and 47x with the two Cohere models on 8 CPU threads. The iGPU leaves most of the CPU free; `WHISPER_CPP_DEVICE=cpu` uses the CPU instead.
+* Tested on NVIDIA, Intel integrated graphics (Vulkan) and CPU. AMD uses the same Vulkan build but hasn't been tested, and neither has arm64.
+* `SHOW_IN_SUBNAME_MODEL` still puts the Whisper model in the file name. `APPEND` names the model that was used.
 
 ---
 
