@@ -480,7 +480,8 @@ The first 25 minutes of 33 English films and episodes on a Tesla P4, compared wi
 * whisper.cpp can't run these models, so subgen downloads [CrispASR](https://github.com/CrispStrobe/CrispASR) (a fork of whisper.cpp) to `MODEL_PATH` on first use and checks it against a fixed SHA-256. Nothing is downloaded while `COHERE_MODEL` is empty.
 * Both models use the `q8_0` version. Add `-f16`, `-q6_k`, `-q5_k`, `-q5_0` or `-q4_k` to a name for another one, e.g. `cohere-transcribe-2-q5_k`.
 * Each file loads the model again, and the log doesn't show progress. If language detection runs first, Whisper stays loaded beside Cohere until it has been idle for `MODEL_CLEANUP_DELAY` seconds, so allow memory for both.
-* Tested on NVIDIA and on CPU. The Vulkan (Intel/AMD) and arm64 versions haven't been tested yet.
+* **On integrated graphics**, Cohere works and is about three times as fast as Whisper there, but a fast CPU can beat both. On a Core Ultra 7 270K, a 5-minute clip ran at 2x real time with Whisper `large-v3-turbo-q5_0`, 6x with `cohere-transcribe-2` and 10x with Nano on the iGPU, and at 17x and 47x with the two Cohere models on 8 CPU threads. The iGPU leaves most of the CPU free; `WHISPER_CPP_DEVICE=cpu` uses the CPU instead.
+* Tested on NVIDIA, Intel integrated graphics (Vulkan) and CPU. AMD uses the same Vulkan build but hasn't been tested, and neither has arm64.
 * `SHOW_IN_SUBNAME_MODEL` still puts the Whisper model in the file name. `APPEND` names the model that was used.
 
 ---
