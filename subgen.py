@@ -413,6 +413,30 @@ def _publish_result(task_id, result=None, error=None):
         else:
             task_result.set_result(result)
 
+_RESULT_CHECK_SECONDS = 1.0
+
+
+def _wait_for_result(task_result: TaskResult, task_data: dict, timeout: float) -> bool:
+    """Wait for the job task_data['path'], which this upload queued or joined. False on timeout.
+
+    An upload can join a job in the moment between it handing out its result and leaving the queue.
+    Nothing would answer that upload, so it queues its own audio once the job is gone."""
+    deadline = time.monotonic() + timeout
+    gone = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if task_result.wait(max(0.0, min(_RESULT_CHECK_SECONDS, remaining))):
+            return True
+        if remaining <= _RESULT_CHECK_SECONDS:
+            return False
+        # Two checks in a row: a detect-language job leaves the queue just before its transcription enters it.
+        gone = 0 if task_queue.is_active(task_data['path']) else gone + 1
+        if gone >= 2 and not task_result.done.is_set():
+            gone = 0
+            if task_queue.put(task_data):
+                logging.info(f"The job {task_data['path']} was waiting on had already finished; queued it again")
+
+
 # ============================================================================
 # HASH GENERATION FOR DEDUPLICATION
 # ============================================================================
@@ -1628,7 +1652,7 @@ async def asr(
             logging.info(f"ASR task {task_id} already queued/processing - waiting for result")
         
         # EVENT LOOP BLOCK FIX: Use asyncio.to_thread so FastAPI can still respond to /status
-        if await asyncio.to_thread(task_result.wait, asr_timeout):
+        if await asyncio.to_thread(_wait_for_result, task_result, asr_task_data, asr_timeout):
             if task_result.error:
                 logging.error(f"ASR task {task_id} failed: {task_result.error}")
                 return {
@@ -1715,7 +1739,7 @@ async def openai_transcriptions(
         else:
             logging.info(f"OpenAI transcription task {task_id} already queued/processing - waiting")
 
-        if await asyncio.to_thread(task_result.wait, asr_timeout):
+        if await asyncio.to_thread(_wait_for_result, task_result, asr_task_data, asr_timeout):
             if task_result.error:
                 return {"error": task_result.error}
             return StreamingResponse(
@@ -1776,7 +1800,7 @@ async def openai_translations(
         else:
             logging.info(f"OpenAI translation task {task_id} already queued/processing - waiting")
 
-        if await asyncio.to_thread(task_result.wait, asr_timeout):
+        if await asyncio.to_thread(_wait_for_result, task_result, asr_task_data, asr_timeout):
             if task_result.error:
                 return {"error": task_result.error}
             return StreamingResponse(
