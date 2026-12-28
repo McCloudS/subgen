@@ -376,3 +376,24 @@ class TestPersistence:
         assert q.save_soon()
         restarted = DeduplicatedQueue(persist_path=str(f))
         assert restarted.take_saved()[0]["path"] == "/tv/last.mkv"
+
+
+def test_job_skipped_at_dequeue_still_refreshes_plex(tmp_path, monkeypatch):
+    """A subtitle that appeared while the job waited skips transcription, but Plex is still told."""
+    video = tmp_path / "show.mkv"
+    video.touch()
+    (tmp_path / "show.en.srt").touch()
+    monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", True)
+    monkeypatch.setattr(subgen, "task_queue", DeduplicatedQueue())
+    generated, refreshed = [], []
+    monkeypatch.setattr(subgen, "gen_subtitles", lambda *a, **kw: generated.append(a))
+    monkeypatch.setattr(subgen, "refresh_plex_metadata", lambda *a: refreshed.append(a))
+    # The worker threads subgen starts at import read subgen.task_queue on each loop.
+    subgen.task_queue.put({"path": str(video), "type": "transcribe", "transcribe_or_translate": "transcribe",
+                           "force_language": subgen.LanguageCode.ENGLISH,
+                           "plex_item_id": "7", "plex_server": "srv", "plex_token": "tok"})
+    deadline = time.monotonic() + 5
+    while not subgen.task_queue.is_idle() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert generated == []
+    assert refreshed == [("7", "srv", "tok")]
