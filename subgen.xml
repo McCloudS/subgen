@@ -32,8 +32,11 @@
     <WebUI>http://[IP]:[PORT:9000]/docs</WebUI>
     <TemplateURL>https://raw.githubusercontent.com/McCloudS/subgen/main/subgen.xml</TemplateURL>
     <Icon>https://raw.githubusercontent.com/McCloudS/subgen/main/icon.png</Icon>
-    <Date>2026-12-27</Date>
-    <Changes>### 2026-12-27
+    <Date>2026-12-28</Date>
+    <Changes>### 2026-12-28
+- Keep the Cohere model loaded between jobs (#466)
+
+### 2026-12-27
 - Add Cohere Transcribe 2 as an optional model (COHERE_MODEL) (#461)
 
 ### 2026-12-24
