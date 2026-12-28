@@ -219,3 +219,185 @@ def test_append_line_names_the_model_used(monkeypatch):
     result = subgen.TranscriptionResult(segments=[{"start": 0, "end": 1, "text": "Hi"}], model="cohere-transcribe-2")
     subgen.appendLine(result)
     assert "cohere-transcribe-2" in result.segments[-1]["text"]
+
+
+# ── Keeping the model loaded (crispasr --server) ─────────────────────────────
+
+SERVER_STUB = r'''#!%(python)s
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+d = %(dir)r
+a = sys.argv
+with open(os.path.join(d, "starts.jsonl"), "a") as f:
+    f.write(json.dumps({"argv": a[1:], "key": os.getenv("CRISPASR_API_KEYS"), "ld": os.environ["LD_LIBRARY_PATH"]}) + "\n")
+if "--server" not in a:
+    json.dump(%(cli)r, open(a[a.index("-of") + 1] + ".json", "w")); sys.exit(0)
+fails = os.path.join(d, "fail_starts")
+n = int(open(fails).read()) if os.path.exists(fails) else 0
+if n:
+    open(fails, "w").write(str(n - 1)); print("CUDA out of memory", flush=True); sys.exit(1)
+print("cohere_v2: encoder 24 x d=768, 14 languages, backend CUDA0", flush=True)
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *x): pass
+    def send(self, data):
+        body = json.dumps(data).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_GET(self): self.send({"status": "ok"})
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        with open(os.path.join(d, "jobs.log"), "a") as f: f.write("in\n")
+        time.sleep(0.2)
+        with open(os.path.join(d, "jobs.log"), "a") as f: f.write("out\n")
+        if os.path.exists(os.path.join(d, "die")): os._exit(1)
+        assert self.path == "/v1/audio/transcriptions" and b"verbose_json" in body and b"timestamp_granularities[]" in body
+        self.send({"segments": [{"text": "Hello there.", "words": [
+            {"word": "Hello", "start": 1.0, "end": 1.3}, {"word": "there.", "start": 1.35, "end": 1.9}]}]})
+ThreadingHTTPServer(("127.0.0.1", int(a[a.index("--port") + 1])), H).serve_forever()
+'''
+
+
+@pytest.fixture
+def server(cohere, monkeypatch, tmp_path):
+    with open(cohere.stub, "w") as f:
+        f.write(SERVER_STUB % {"python": sys.executable, "dir": str(tmp_path), "cli": HELLO})
+    monkeypatch.setattr(subgen, "whisper_cpp_server", True)
+    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
+    monkeypatch.setenv("CRISPASR_API_KEYS", "secret")
+
+    class Server:
+        dir = tmp_path
+
+        @staticmethod
+        def starts():
+            path = tmp_path / "starts.jsonl"
+            return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+        @staticmethod
+        def job(language="en", audio=None):
+            return subgen._try_cohere(audio or wav(), "transcribe", language, "a.mkv")[0]
+
+    yield Server
+    subgen.stop_cohere_server()
+
+
+def test_server_keeps_the_model_loaded_between_jobs(server):
+    first, second = server.job(), server.job("fr")
+    assert [s["text"] for s in first.segments] == [s["text"] for s in second.segments] == ["Hello there."]
+    assert first.segments[0]["start"] == 1.0
+    start, = server.starts()
+    assert "--server" in start["argv"] and "127.0.0.1" in start["argv"]
+    assert start["key"] is None and start["ld"]  # its own libraries; no key that subgen would have to send
+
+
+def test_jobs_wait_for_the_one_copy_of_the_model(server):
+    import threading
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(server.job())) for _ in range(3)]
+    [t.start() for t in threads]
+    [t.join(20) for t in threads]
+    assert len(results) == 3 and all(r.segments for r in results)
+    assert len(server.starts()) == 1
+    assert (server.dir / "jobs.log").read_text().split() == ["in", "out"] * 3
+
+
+def test_out_of_memory_unloads_whisper_and_tries_once_more(server, monkeypatch, caplog):
+    (server.dir / "fail_starts").write_text("1")
+    freed = []
+    monkeypatch.setattr(subgen, "stop_whisper_servers", lambda: freed.append(1) or 1)
+    assert server.job().segments
+    assert freed == [1] and len(server.starts()) == 2 and "Unloaded Whisper" in caplog.text
+
+
+@pytest.mark.parametrize("idle_whisper,starts", [(0, 1), (1, 2)])
+def test_whisper_takes_over_when_cohere_cannot_load(server, monkeypatch, idle_whisper, starts):
+    (server.dir / "fail_starts").write_text("9")
+    monkeypatch.setattr(subgen, "stop_whisper_servers", lambda: idle_whisper)
+    assert server.job() is None
+    assert len(server.starts()) == starts
+
+
+def test_a_crashed_server_is_replaced_for_the_next_job(server, monkeypatch):
+    monkeypatch.setattr(subgen, "stop_whisper_servers", lambda: 0)
+    (server.dir / "die").touch()
+    assert server.job() is None  # Whisper does this one
+    (server.dir / "die").unlink()
+    assert server.job().segments and len(server.starts()) == 2
+
+
+def test_files_too_long_for_the_server_use_the_command(server, monkeypatch):
+    server.job()
+    proc = subgen._cohere_server.proc
+    monkeypatch.setattr(subgen, "_CRISPASR_MAX_UPLOAD", 10)
+    assert server.job().segments
+    assert proc.poll() is not None  # not two copies of the model
+    assert "--server" not in server.starts()[-1]["argv"]
+
+
+def test_server_off_loads_the_model_for_each_job(server, monkeypatch):
+    monkeypatch.setattr(subgen, "whisper_cpp_server", False)
+    assert server.job().segments
+    assert "--server" not in server.starts()[0]["argv"] and subgen._cohere_server is None
+
+
+def test_cleanup_does_not_stop_a_busy_server(server):
+    server.job()
+    with subgen._cohere_lock:
+        assert subgen.stop_cohere_server() is False
+        assert subgen._cohere_server.alive()
+    assert subgen.stop_cohere_server() is True and subgen._cohere_server is None
+
+
+@pytest.mark.parametrize("clear,model,expected", [
+    (True, "auto", {"whisper", "cohere"}),   # default: both unload when idle
+    (False, "auto", {"whisper"}),            # Cohere stays loaded, its helper doesn't
+    (False, "", set()),                      # Cohere off: Whisper stays loaded, as before
+])
+def test_what_unloads_when_idle(monkeypatch, clear, model, expected):
+    stopped = set()
+    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
+    monkeypatch.setattr(subgen, "clear_vram_on_complete", clear)
+    monkeypatch.setattr(subgen, "cohere_model", model)
+    monkeypatch.setattr(subgen, "_cohere_retry_at", 0.0)
+    monkeypatch.setattr(subgen, "stop_whisper_servers", lambda: stopped.add("whisper") or 1)
+    monkeypatch.setattr(subgen, "stop_cohere_server", lambda: stopped.add("cohere") or True)
+    monkeypatch.setattr(subgen, "task_queue", subgen.DeduplicatedQueue())
+    scheduled = []
+    monkeypatch.setattr(subgen, "schedule_model_cleanup", lambda: scheduled.append(1))
+    subgen.delete_model()
+    assert bool(scheduled) is bool(expected)
+    subgen.perform_model_cleanup()
+    assert stopped == expected
+
+
+def test_whisper_stays_loaded_while_cohere_is_unavailable(monkeypatch):
+    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
+    monkeypatch.setattr(subgen, "cohere_model", "auto")
+    monkeypatch.setattr(subgen, "_cohere_retry_at", subgen.time.monotonic() + 60)
+    assert subgen._cohere_leads() is False
+
+
+def test_startup_preloads_cohere_instead_of_whisper(server, monkeypatch):
+    monkeypatch.setattr(subgen, "clear_vram_on_complete", False)
+    monkeypatch.setattr(subgen, "_checkout_whisper_server", lambda path: pytest.fail("Whisper must not load"))
+    subgen.preload_whisper_server()
+    assert subgen._cohere_server.alive()
+
+
+def test_startup_preloads_whisper_when_cohere_cannot_load(server, monkeypatch):
+    (server.dir / "fail_starts").write_text("9")
+    loaded = []
+    monkeypatch.setattr(subgen, "clear_vram_on_complete", False)
+    monkeypatch.setattr(subgen, "_whisper_server_binary", lambda: "whisper-server")
+    monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: "m.bin")
+    monkeypatch.setattr(subgen, "_checkout_whisper_server", lambda path: loaded.append(path))
+    subgen.preload_whisper_server()
+    assert loaded == ["m.bin"]
+
+
+def test_cohere_uses_all_the_cores_because_it_runs_alone(monkeypatch):
+    monkeypatch.setattr(subgen, "_available_cpus", lambda: 12)
+    monkeypatch.setattr(subgen, "concurrent_transcriptions", 2)
+    monkeypatch.setattr(subgen, "_whisper_threads_env", "")
+    assert subgen._cohere_threads() == 12
+    monkeypatch.setattr(subgen, "_whisper_threads_env", "3")
+    assert subgen._cohere_threads() == 3

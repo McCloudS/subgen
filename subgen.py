@@ -332,6 +332,7 @@ async def lifespan(app: FastAPI):
         stop_watching()
         task_queue.save_soon()
         stop_whisper_servers()
+        stop_cohere_server()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -2746,6 +2747,7 @@ _WCP_PROGRESS_RE = re.compile(r"whisper_print_progress_callback: progress = *(\d
 
 class _WhisperServer:
     """One whisper-server process with one model loaded, bound to localhost on a free port."""
+    name = 'whisper-server'
 
     def __init__(self, model_path: str):
         self.model_path = model_path
@@ -2769,18 +2771,30 @@ class _WhisperServer:
                     logging.debug(f"Could not log progress: {e}")
                 continue
             self.output.append(line)
-            logging.debug(f"whisper-server: {line}")
+            logging.debug(f"{self.name}: {line}")
+
+    def _command(self, port: int) -> list:
+        return [_whisper_server_binary(), '-m', self.model_path, '--host', '127.0.0.1', '--port', str(port),
+                '-t', str(whispercpp_threads()), '-mc', '0', '-pp'] + _whispercpp_dtw_args(self.model_path) + _whispercpp_device_args()
+
+    def _env(self):
+        return None  # subgen's own
+
+    def _started(self):
+        _log_whispercpp_device('\n'.join(self.output))
+
+    def _start_failed(self, output: str):
+        if _DAMAGED_MODEL.search(output):
+            _handle_damaged_model(self.model_path)
 
     def start(self):
         import socket
         with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
-        cmd = [_whisper_server_binary(), '-m', self.model_path, '--host', '127.0.0.1', '--port', str(port),
-               '-t', str(whispercpp_threads()), '-mc', '0', '-pp'] + _whispercpp_dtw_args(self.model_path) + _whispercpp_device_args()
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                     errors='replace', start_new_session=True)
-        threading.Thread(target=self._read_output, daemon=True, name='whisper-server-log').start()
+        self.proc = subprocess.Popen(self._command(port), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     errors='replace', start_new_session=True, env=self._env())
+        threading.Thread(target=self._read_output, daemon=True, name=f'{self.name}-log').start()
         self.url = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + _WCP_SERVER_START_SECONDS
         while time.monotonic() < deadline:
@@ -2788,17 +2802,16 @@ class _WhisperServer:
                 break
             try:
                 if requests.get(self.url + '/health', timeout=2).ok:
-                    _log_whispercpp_device('\n'.join(self.output))
-                    logging.info(f"whisper-server started with {os.path.basename(self.model_path)} (model stays loaded)")
+                    self._started()
+                    logging.info(f"{self.name} started with {os.path.basename(self.model_path)} (model stays loaded)")
                     return
             except requests.RequestException:
                 pass
             time.sleep(0.25)
         self.stop()
         tail = '\n'.join(list(self.output)[-20:])
-        if _DAMAGED_MODEL.search(tail):
-            _handle_damaged_model(self.model_path)
-        raise RuntimeError(f"whisper-server did not start: {tail[-500:]}")
+        self._start_failed(tail)
+        raise RuntimeError(f"{self.name} did not start: {tail[-500:]}")
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -2815,24 +2828,24 @@ class _WhisperServer:
                 self.proc.wait()
         self.proc = None
 
-    def inference(self, wav_bytes: bytes, fields: dict, timeout: int) -> dict:
+    def inference(self, wav_bytes: bytes, fields: dict, timeout: int, path: str = '/inference') -> dict:
         try:
-            resp = requests.post(self.url + '/inference', files={'file': ('audio.wav', wav_bytes)},
+            resp = requests.post(self.url + path, files={'file': ('audio.wav', wav_bytes)},
                                  data=fields, timeout=(10, timeout))
         except requests.Timeout:
             self.stop()  # still busy with this job, and it can only run one at a time
-            raise RuntimeError(f"whisper-server took longer than {timeout}s")
+            raise RuntimeError(f"{self.name} took longer than {timeout}s")
         except requests.RequestException as e:
             died = not self.alive()
             self.stop()
             tail = '\n'.join(list(self.output)[-10:])
-            raise RuntimeError(f"whisper-server request failed{' (it exited)' if died else ''}: {e} {tail[-300:]}")
+            raise RuntimeError(f"{self.name} request failed{' (it exited)' if died else ''}: {e} {tail[-300:]}")
         try:
             data = resp.json()
         except ValueError:
             data = {}
         if not resp.ok or 'error' in data:
-            raise RuntimeError(f"whisper-server returned {resp.status_code}: {str(data.get('error') or resp.text)[:300]}")
+            raise RuntimeError(f"{self.name} returned {resp.status_code}: {str(data.get('error') or resp.text)[:300]}")
         return data
 
 
@@ -2919,8 +2932,11 @@ def _whisper_server_request(wav_bytes: bytes, fields: dict, timeout: int, title:
 def preload_whisper_server() -> None:
     """With WHISPER_CPP_SERVER on and CLEAR_VRAM_ON_COMPLETE off, load the model at startup so even the
     first job doesn't wait for it."""
-    if not (whisper_cpp_server and transcribe_backend == 'whispercpp' and not clear_vram_on_complete
-            and _whisper_server_binary()):
+    if not (whisper_cpp_server and transcribe_backend == 'whispercpp' and not clear_vram_on_complete):
+        return
+    if _cohere_leads() and _preload_cohere():
+        return  # Whisper only helps out then: it loads when a job needs it
+    if not _whisper_server_binary():
         return
     try:
         server = _checkout_whisper_server(_ensure_whispercpp_model())
@@ -3095,6 +3111,9 @@ _COHERE_RETRY_SECONDS = 300  # after setup fails (no network, disk full), use Wh
 _cohere_setup_lock = Lock()
 _cohere_retry_at = 0.0
 _cohere_last_device = None
+_cohere_server = None            # the running server, if any
+_cohere_lock = Lock()            # held for a whole job: one at a time, others wait
+_CRISPASR_MAX_UPLOAD = 500 * 1024 * 1024  # its server refuses more than 512 MB, about 4.6 hours of audio
 _CRISPASR_DEVICE_RE = re.compile(r'cohere_v2: encoder .*backend (\S+)')
 
 
@@ -3287,23 +3306,148 @@ def _split_unspaced(words: list) -> list:
     return segments
 
 
-def _run_crispasr(cli: str, model_path: str, audio_path: str, output_prefix: str, language: str, timeout: int) -> dict:
-    """Run CrispASR on one file and return its full JSON."""
-    global _cohere_last_device
-    cmd = [cli, '-m', model_path, '-f', audio_path, '-of', output_prefix, '-ojf', '-l', language,
-           '-t', str(whispercpp_threads())] + _whispercpp_device_args()
+def _cohere_leads() -> bool:
+    """Is Cohere the main model? Whisper then only helps out, and is unloaded when idle even with
+    CLEAR_VRAM_ON_COMPLETE=False. Not while Cohere is unavailable and Whisper does its jobs."""
+    return bool(cohere_model) and transcribe_backend == 'whispercpp' and time.monotonic() >= _cohere_retry_at
+
+
+def _cohere_threads() -> int:
+    """CPU threads for Cohere. It runs one job at a time, so it doesn't share the cores between
+    CONCURRENT_TRANSCRIPTIONS as whispercpp_threads() does."""
+    if _whisper_threads_env.isdigit():
+        return int(_whisper_threads_env)
+    return max(1, min(16, _available_cpus()))
+
+
+def _crispasr_env(cli: str) -> dict:
     # Its libraries have the same names as whisper.cpp's, which ldconfig would find first.
     folder = os.path.dirname(os.path.realpath(cli))
     env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(p for p in (folder, os.getenv('LD_LIBRARY_PATH', '')) if p))
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout, env=env)
-    match = _CRISPASR_DEVICE_RE.search(proc.stderr or '')
+    env.pop('CRISPASR_API_KEYS', None)  # the server would ask subgen for a key
+    return env
+
+
+def _log_cohere_device(output: str):
+    global _cohere_last_device
+    match = _CRISPASR_DEVICE_RE.search(output)
     if match and match.group(1) != _cohere_last_device:
         _cohere_last_device = match.group(1)
         logging.info(f"Cohere Transcribe is running on {_cohere_last_device}")
-    if proc.returncode != 0:
-        raise RuntimeError(f"crispasr exited {proc.returncode}: {(proc.stderr or '').strip()[-500:]}")
-    with open(output_prefix + '.json', encoding='utf-8', errors='replace') as f:
-        return json.load(f)
+
+
+class _CohereServer(_WhisperServer):
+    """One `crispasr --server` process with the Cohere model loaded."""
+    name = 'Cohere server'
+
+    def __init__(self, cli: str, model_path: str):
+        super().__init__(model_path)
+        self.cli = cli
+
+    def _command(self, port: int) -> list:
+        return [self.cli, '--server', '-m', self.model_path, '--host', '127.0.0.1', '--port', str(port),
+                '-t', str(_cohere_threads())] + _whispercpp_device_args()
+
+    def _env(self):
+        return _crispasr_env(self.cli)
+
+    def _started(self):
+        _log_cohere_device('\n'.join(self.output))
+
+    def _start_failed(self, output: str):
+        pass
+
+    def transcribe(self, wav_bytes: bytes, language: str, timeout: int) -> dict:
+        """The same shape as the crispasr command's JSON. (/inference has no word times.)"""
+        data = self.inference(wav_bytes, {'language': language, 'response_format': 'verbose_json',
+                                          'timestamp_granularities[]': 'word'}, timeout, '/v1/audio/transcriptions')
+        return {'transcription': [{
+            'text': seg.get('text') or '',
+            'words': [{'text': w.get('word') or '', 'offsets': {'from': round(w['start'] * 1000), 'to': round(w['end'] * 1000)}}
+                      for w in seg.get('words') or []],
+        } for seg in data.get('segments') or []]}
+
+
+def _get_cohere_server(cli: str, model_path: str) -> _CohereServer:
+    """The running Cohere server, started if needed. Call with _cohere_lock held."""
+    global _cohere_server
+    if _cohere_server is not None and not (_cohere_server.alive() and _cohere_server.model_path == model_path):
+        _drop_cohere_server()
+    if _cohere_server is None:
+        server = _CohereServer(cli, model_path)
+        server.start()
+        _cohere_server = server
+    return _cohere_server
+
+
+def _drop_cohere_server() -> bool:
+    global _cohere_server
+    server, _cohere_server = _cohere_server, None
+    if server is None:
+        return False
+    server.stop()
+    return True
+
+
+def stop_cohere_server() -> bool:
+    """Stop the Cohere server unless a job is using it. Returns whether one stopped."""
+    if not _cohere_lock.acquire(blocking=False):
+        return False
+    try:
+        return _drop_cohere_server()
+    finally:
+        _cohere_lock.release()
+
+
+def _preload_cohere() -> bool:
+    """Load Cohere at startup. False if it can't be (then Whisper is preloaded instead)."""
+    setup = _cohere_setup()
+    if setup is None:
+        return False
+    cli, _, model_path = setup
+    try:
+        with _cohere_lock:
+            _get_cohere_server(cli, model_path)
+        return True
+    except Exception as e:
+        logging.warning(f"Could not preload Cohere: {e}")
+        return False
+
+
+def _run_crispasr(cli: str, model_path: str, audio_bytes: bytes, language: str, timeout: int) -> dict:
+    """Run the crispasr command on one file, which loads the model for it, and return its full JSON."""
+    tmp_dir = tempfile.mkdtemp(prefix='subgen_cohere_')
+    try:
+        audio_path, output_prefix = os.path.join(tmp_dir, 'audio.wav'), os.path.join(tmp_dir, 'out')
+        with open(audio_path, 'wb') as f:
+            f.write(audio_bytes)
+        cmd = [cli, '-m', model_path, '-f', audio_path, '-of', output_prefix, '-ojf', '-l', language,
+               '-t', str(_cohere_threads())] + _whispercpp_device_args()
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout, env=_crispasr_env(cli))
+        _log_cohere_device(proc.stderr or '')
+        if proc.returncode != 0:
+            raise RuntimeError(f"crispasr exited {proc.returncode}: {(proc.stderr or '').strip()[-500:]}")
+        with open(output_prefix + '.json', encoding='utf-8', errors='replace') as f:
+            return json.load(f)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _cohere_transcribe(cli: str, model_path: str, audio_bytes: bytes, language: str, timeout: int) -> dict:
+    """One job on the loaded model, or with the command when the server is off or the file is too long for it."""
+    with _cohere_lock:
+        if not whisper_cpp_server or len(audio_bytes) > _CRISPASR_MAX_UPLOAD:
+            _drop_cohere_server()  # so there is never a second copy of the model
+            return _run_crispasr(cli, model_path, audio_bytes, language, timeout)
+        try:
+            return _get_cohere_server(cli, model_path).transcribe(audio_bytes, language, timeout)
+        except RuntimeError as e:
+            # Most likely out of memory. An idle Whisper is the only thing here to free, so try again once without it.
+            died = _cohere_server is None or not _cohere_server.alive()
+            if not died or 'took longer' in str(e) or not stop_whisper_servers():
+                raise
+            logging.warning(f"{e}. Unloaded Whisper to make room; trying Cohere again.")
+            return _get_cohere_server(cli, model_path).transcribe(audio_bytes, language, timeout)
 
 
 def _try_cohere(audio_bytes: bytes, task: str, language: str, display_name: str) -> tuple:
@@ -3315,7 +3459,6 @@ def _try_cohere(audio_bytes: bytes, task: str, language: str, display_name: str)
     if setup is None:
         return None, language
     cli, name, model_path = setup
-    tmp_dir = tempfile.mkdtemp(prefix='subgen_cohere_')
     try:
         if not language:
             # Cohere can guess the language but doesn't say which one it heard
@@ -3323,11 +3466,8 @@ def _try_cohere(audio_bytes: bytes, task: str, language: str, display_name: str)
             logging.info(f"Detected language '{language}' for {display_name}")
             if language not in _COHERE_LANGUAGES:
                 return None, language
-        audio_path = os.path.join(tmp_dir, 'audio.wav')
-        with open(audio_path, 'wb') as f:
-            f.write(audio_bytes)
         logging.info(f"Cohere Transcribe: transcribing {display_name} with {name}")
-        data = _run_crispasr(cli, model_path, audio_path, os.path.join(tmp_dir, 'out'), language, max(asr_timeout, 3600))
+        data = _cohere_transcribe(cli, model_path, audio_bytes, language, max(asr_timeout, 3600))
         words = _cohere_words(data)
         if not words and any(seg.get('text', '').strip() for seg in data.get('transcription', [])):
             raise RuntimeError("crispasr returned text without word times")
@@ -3340,8 +3480,6 @@ def _try_cohere(audio_bytes: bytes, task: str, language: str, display_name: str)
     except Exception as e:
         logging.warning(f"Cohere Transcribe failed for {display_name} ({e}); using Whisper instead")
         return None, language
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display_name: str) -> "TranscriptionResult":
@@ -3627,7 +3765,10 @@ def perform_model_cleanup():
         with active_direct_tasks_lock:
             system_is_idle = task_queue.is_idle() and active_direct_tasks == 0
             
-        if clear_vram_on_complete and system_is_idle:
+        if system_is_idle and not clear_vram_on_complete and _cohere_leads():
+            if stop_whisper_servers():
+                logging.info("whisper-server stopped; Cohere stays loaded")
+        elif clear_vram_on_complete and system_is_idle:
             logging.debug("Queue and direct tasks idle; clearing model from memory.")
             if model: 
                 try:
@@ -3640,6 +3781,8 @@ def perform_model_cleanup():
             
             if transcribe_backend == 'whispercpp' and stop_whisper_servers():
                 logging.info("whisper-server stopped; the model is unloaded until the next job")
+            if stop_cohere_server():
+                logging.info("Cohere server stopped; the model is unloaded until the next job")
             if transcribe_backend != 'whispercpp' and transcribe_device.lower() == 'cuda':
                 try:
                     import torch
@@ -3663,8 +3806,9 @@ def delete_model():
     This prevents unnecessary timer resets when a large batch is being processed.
     """
     global active_direct_tasks
-    # 1. If we aren't supposed to clear VRAM, don't bother with timers at all.
-    if not clear_vram_on_complete:
+    # 1. If we aren't supposed to clear VRAM, don't bother with timers at all, unless Whisper is only
+    # helping Cohere: then it still unloads when idle.
+    if not clear_vram_on_complete and not _cohere_leads():
         return
 
     # 2. Only schedule cleanup if the queue is empty AND no other workers are processing.
@@ -6053,6 +6197,8 @@ if __name__ == "__main__":
                 logging.warning(f"COHERE_MODEL is ignored: {e}")
         if whisper_cpp_server and _whisper_server_binary():
             keep = "kept loaded" if not clear_vram_on_complete else f"unloaded after {model_cleanup_delay}s idle (CLEAR_VRAM_ON_COMPLETE)"
+            if cohere_model and not clear_vram_on_complete:
+                keep = f"Cohere kept loaded, Whisper unloaded after {model_cleanup_delay}s idle"
             logging.info(f"WHISPER_CPP_SERVER: model loaded once in whisper-server ({_whisper_server_binary()}), {keep}")
     else:
         logging.info(f"Backend: faster-whisper, Transcribe device: {transcribe_device}, Model: {whisper_model}")
