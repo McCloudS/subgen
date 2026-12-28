@@ -146,3 +146,39 @@ def test_upload_waiting_on_a_file_job_gets_its_result_when_a_subtitle_appears(qu
     upload.join(5)
     assert str(video) in generated
     assert results["upload"].status_code == 200 and not _timed_out(results["upload"])
+
+
+def test_upload_joining_a_job_that_already_answered_queues_its_own_audio(queue, monkeypatch, tmp_path):
+    # The file job has published its result and is only refreshing Plex when the upload joins it.
+    video = str(tmp_path / "show.mkv")
+    release = threading.Event()
+    routed = []
+    monkeypatch.setattr(subgen, "asr_timeout", 10)
+    monkeypatch.setattr(subgen, "_RESULT_CHECK_SECONDS", 0.05)
+    monkeypatch.setattr(subgen, "gen_subtitles", lambda path, *a, **k: subgen._publish_result(path, RESULT))
+    monkeypatch.setattr(subgen, "refresh_plex_metadata", lambda *a: release.wait(5))
+    monkeypatch.setattr(subgen, "get_audio_start_time", lambda path: 0.0)
+    monkeypatch.setattr(subgen, "_route_transcription", lambda *a, **k: routed.append(1) or RESULT)
+    queue.put({"path": video, "type": "transcribe", "transcribe_or_translate": "transcribe",
+               "force_language": subgen.LanguageCode.NONE,
+               "plex_item_id": "1", "plex_server": "s", "plex_token": "t"})
+    _wait_for(lambda: video in queue.get_processing_tasks())
+    time.sleep(0.1)
+    results = {}
+    upload = _start(results, "upload", video_file=video)
+    _wait_for(lambda: _waiters(video) == 1)
+    time.sleep(0.3)
+    assert routed == [], "it waits while the job is still in the queue"
+    release.set()
+    upload.join(5)
+    assert not upload.is_alive() and routed == [1]
+    assert results["upload"].status_code == 200 and not _timed_out(results["upload"])
+
+
+def test_waiting_tolerates_the_gap_between_detection_and_transcription(queue, monkeypatch):
+    # The path is out of the queue for a moment while a detect job hands over to its transcription.
+    monkeypatch.setattr(subgen, "_RESULT_CHECK_SECONDS", 0.05)
+    active = iter([False, True, False, True])
+    monkeypatch.setattr(queue, "is_active", lambda path, **k: next(active, True))
+    monkeypatch.setattr(queue, "put", lambda item: (_ for _ in ()).throw(AssertionError("queued twice")))
+    assert subgen._wait_for_result(subgen.TaskResult(), {"path": "/tv/a.mkv"}, 0.4) is False
