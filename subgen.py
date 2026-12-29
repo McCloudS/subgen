@@ -67,6 +67,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import unicodedata
 import wave
 import xml.etree.ElementTree as ET
 import zlib
@@ -1150,6 +1151,7 @@ def _extend_short_cues(segments: list) -> None:
 # Over music or non-speech Whisper can loop one phrase ("I'm sorry, I can't help it." 16 times in
 # 30 s) or emit credits from its training subtitles ("Transcription by CastingWords").
 _REPEAT_MIN_WORDS  = 3    # shorter phrases ("No! No! No!") are often real speech, never collapsed
+_REPEAT_MIN_CHARS  = 8    # the same in Chinese and Japanese, where each "word" is about one character
 _REPEAT_MAX_WORDS  = 25
 _REPEAT_MIN_COPIES = 3    # a phrase said twice is left alone
 _REPEAT_MAX_GAP    = 2.0  # copies must follow each other without a real pause (seconds)
@@ -1181,13 +1183,13 @@ def _norm_word(word: str) -> str:
     return re.sub(r"[^\w]", "", word.lower())
 
 
-def _collapse_repeated_phrases(words: list) -> tuple:
+def _collapse_repeated_phrases(words: list, min_words: int = _REPEAT_MIN_WORDS) -> tuple:
     """Keep the first copy of a phrase repeated back to back 3+ times. Returns (words, phrases_removed)."""
     norm = [_norm_word(w["word"]) for w in words]
     out, removed, i, n = [], 0, 0, len(words)
     while i < n:
         best_p, best_k = 0, 1
-        for p in range(_REPEAT_MIN_WORDS, min(_REPEAT_MAX_WORDS, (n - i) // _REPEAT_MIN_COPIES) + 1):
+        for p in range(min_words, min(_REPEAT_MAX_WORDS, (n - i) // _REPEAT_MIN_COPIES) + 1):
             phrase = norm[i:i + p]
             if not all(phrase):
                 continue
@@ -1318,7 +1320,7 @@ def _log_hallucinations(repeats: int, credits: int, display_name: str) -> None:
         logging.info(f"Removed {' and '.join(parts)}{where} (Whisper hallucinations; HALLUCINATION_FILTER=False keeps them)")
 
 
-def split_segments(words: list, display_name: str = "") -> list:
+def split_segments(words: list, display_name: str = "", language: str = "") -> list:
     """Convert flat word list → subtitle segment dicts (Netflix-style guidelines).
 
     1. Split into units at sentence ends and pauses.
@@ -1326,24 +1328,29 @@ def split_segments(words: list, display_name: str = "") -> list:
     3. Pack consecutive pieces into cues while they fit, so short sentences share a
        two-line cue and stray fragments join their sentence.
     4. Extend cues that would flash by too quickly.
-    With HALLUCINATION_FILTER, phrases looped 3+ times keep one copy and invented credits are dropped."""
+    With HALLUCINATION_FILTER, phrases looped 3+ times keep one copy and invented credits are dropped.
+    language is the language of the text: Chinese and Japanese are written without spaces."""
     if not words:
         return []
+    unspaced = language in _UNSPACED_LANGUAGES
     repeats = credits = 0
     if hallucination_filter:
-        words, repeats = _collapse_repeated_phrases(words)
-    cues, cur = [], []
-    for unit in _split_units(words):
-        for piece in _split_long_unit(unit):
-            if cur and _can_merge(cur, piece):
-                cur = cur + piece
-            else:
-                if cur:
-                    cues.append(cur)
-                cur = list(piece)
-    if cur:
-        cues.append(cur)
-    segments = [_format_subtitle(c) for c in cues]
+        words, repeats = _collapse_repeated_phrases(words, _REPEAT_MIN_CHARS if unspaced else _REPEAT_MIN_WORDS)
+    if unspaced:
+        segments = _split_unspaced(words)
+    else:
+        cues, cur = [], []
+        for unit in _split_units(words):
+            for piece in _split_long_unit(unit):
+                if cur and _can_merge(cur, piece):
+                    cur = cur + piece
+                else:
+                    if cur:
+                        cues.append(cur)
+                    cur = list(piece)
+        if cur:
+            cues.append(cur)
+        segments = [_format_subtitle(c) for c in cues]
     if hallucination_filter:
         segments, credits = _drop_credit_cues(segments)
     _log_hallucinations(repeats, credits, display_name)
@@ -1356,7 +1363,7 @@ def extract_words(fw_segments: list) -> list:
     for seg in fw_segments:
         if seg.words:
             for w in seg.words:
-                words.append({"word": w.word.strip(), "start": w.start, "end": w.end})
+                words.append({"word": w.word.strip(), "start": w.start, "end": w.end, "space": w.word[:1] == " "})
         else:
             # No word timestamps — treat segment as single unit
             words.append({"word": seg.text.strip(), "start": seg.start, "end": seg.end})
@@ -2076,7 +2083,7 @@ def asr_task_worker(task_data: dict) -> None:
                 fw_segments = _consume_segments_with_progress(fw_segments_gen, info, display_name)
                 words = extract_words(fw_segments)
                 result = TranscriptionResult(
-                    segments=split_segments(words, display_name),
+                    segments=split_segments(words, display_name, 'en' if task == 'translate' else info.language),
                     language=info.language,
                 )
             return result
@@ -2447,13 +2454,15 @@ def _apply_dtw_times(tokens: list, seg_start: int = 0, prev: int = 0) -> int:
     return prev
 
 
-def _wcp_tokens_to_words(transcription: list) -> list:
+def _wcp_tokens_to_words(transcription: list, language: str = "") -> list:
     """Extract word-level dicts from whisper.cpp full-JSON transcription array.
 
     whisper.cpp uses BPE tokens: continuation tokens (e.g. 'ingo' in 'B'+'ingo')
     have no leading space; word-boundary tokens do (' Bingo', ' Mom').
     We merge continuations into the previous word so split_segments() sees real words.
+    Chinese and Japanese have no spaces, so there only Latin letters, digits and closing punctuation are merged.
     """
+    unspaced = language in _UNSPACED_LANGUAGES
     words = []
     dtw_end = 0
     for seg in transcription:
@@ -2496,11 +2505,13 @@ def _wcp_tokens_to_words(transcription: list) -> list:
                     words[-1]['end'] = max(words[-1]['end'], t_to)
                 continue
 
-            if has_space or force_new or not words:
+            if has_space or force_new or not words or (unspaced and not _continues_unspaced(words[-1]['word'], stripped)):
                 # new word: strip a speaker dash glued to its front (" -Ew")
                 text = _WCP_SPEAKER_DASH.sub('', stripped).strip()
                 if text:
                     words.append({'word': text, 'start': t_from, 'end': t_to})
+                    if unspaced:
+                        words[-1]['space'] = has_space
                     if 'p' in tok:
                         words[-1]['_ps'] = [tok['p']]
                     force_new = False
@@ -3279,8 +3290,16 @@ def _cohere_words(data: dict) -> list:
     return words
 
 
+_UNSPACED_LANGUAGES = ('zh', 'ja', 'yue')
 _CJK_SENTENCE_END = re.compile(r'[。！？!?…][」』）)"”]*$')
 _CJK_SOFT_BREAK = re.compile(r'[、，,；;：:]$')
+
+
+def _continues_unspaced(word: str, token: str) -> bool:
+    """Whether a token without a leading space belongs to the word before it in Chinese or Japanese text."""
+    if word[-1].isascii() and word[-1].isalnum() and token[0].isascii() and token[0].isalnum():
+        return True
+    return all(unicodedata.category(c) in ('Po', 'Pe', 'Pf') for c in token)
 
 
 def _split_unspaced(words: list) -> list:
@@ -3289,13 +3308,17 @@ def _split_unspaced(words: list) -> list:
     line = max(8, max_line_length // 2)
 
     def text(ws):
-        return ''.join(w['word'] for w in ws)
+        out = ''
+        for w in ws:
+            # a space only separates Latin words ("New York")
+            out += ' ' + w['word'] if w.get('space') and out[-1:].isascii() and out and w['word'][:1].isascii() else w['word']
+        return out
 
     def soft_cut(ws, limit):
         """Words to put before a cut: up to the last comma in the second half of the limit, else all that fit."""
-        length = fit = best = 0
+        fit = best = 0
         for i, w in enumerate(ws, 1):
-            length += len(w['word'])
+            length = len(text(ws[:i]))
             if length > limit:
                 break
             fit = i
@@ -3326,6 +3349,9 @@ def _split_unspaced(words: list) -> list:
                 body = f"{text(piece[:i])}\n{text(piece[i:])}"
             segments.append({'start': piece[0]['start'], 'end': min(piece[-1]['end'], piece[0]['start'] + max_segment_secs),
                              'text': body})
+            ps = [w['p'] for w in piece if 'p' in w]
+            if ps:
+                segments[-1]['p'] = sum(ps) / len(ps)
     _extend_short_cues(segments)
     return segments
 
@@ -3572,10 +3598,11 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
             transcription, removed["loops"] = _drop_loop_segments(transcription)
             if speech_check:
                 speech = _vad_speech_segments(audio_path)
-        words = _wcp_tokens_to_words(transcription)
+        text_language = 'en' if task == 'translate' else detected_language
+        words = _wcp_tokens_to_words(transcription, text_language)
 
         if words:
-            segments = split_segments(words, display_name)
+            segments = split_segments(words, display_name, text_language)
             logging.info(f"whisper.cpp: {len(transcription)} raw segments → {len(segments)} after Netflix split for {display_name}")
         else:
             # Fallback: raw segment text (no word timestamps available)
@@ -3941,7 +3968,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
                 fw_segments = _consume_segments_with_progress(fw_segments_gen, info, display_name)
                 words = extract_words(fw_segments)
                 result = TranscriptionResult(
-                    segments=split_segments(words, display_name),
+                    segments=split_segments(words, display_name, 'en' if transcription_type == 'translate' else info.language),
                     language=info.language,
                 )
             return result
