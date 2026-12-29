@@ -392,7 +392,7 @@ touch "/tv/Some Show/Season 1/.subgen_skip"  # skips just that season
 |---|---|---|
 | `SKIP_IF_TARGET_SUBTITLES_EXIST` | `True` | Skips if a subtitle in the target language already exists, embedded or as a file next to the video (or one folder level down, e.g. `Subs/`). The target is the audio language Subgen would transcribe, or English when `TRANSCRIBE_OR_TRANSLATE=translate`. An external file counts if its name is the video's name followed by a language code (`Movie.en.srt`). It also skips if the `SUBTITLE_LANGUAGE_NAME` file or the exact file Subgen would write already exists. When the audio language is unknown, any subtitle counts, unless `SUBTITLE_LANGUAGE_NAME` is set to a valid language. With `SKIP_ONLY_SUBGEN_SUBTITLES` only external files with `subgen` in the name count, and embedded tracks don't. |
 | `SKIP_IF_EXTERNAL_SUBTITLES_EXIST`| `False` | Skips if an external subtitle file in the `SUBTITLE_LANGUAGE_NAME` language exists next to the video (or one folder level down). Does nothing unless `SUBTITLE_LANGUAGE_NAME` is set to a valid language. Embedded tracks don't count. It only adds something when `SKIP_IF_TARGET_SUBTITLES_EXIST` is `False`, since that setting already makes the same check. Honors `SKIP_ONLY_SUBGEN_SUBTITLES`. |
-| `SKIP_IF_INTERNAL_SUBTITLES_LANGUAGE`| *(empty)* | Language code (e.g. `eng`). Skips if the file has an embedded subtitle stream in this language. Empty means the check is off. Forced streams are ignored when `IGNORE_FORCED_SUBTITLES` is `True`. |
+| `SKIP_IF_INTERNAL_SUBTITLES_LANGUAGE`| `''` | Language code (e.g. `eng`). Skips if the file has an embedded subtitle stream in this language. Empty means the check is off. Forced streams are ignored when `IGNORE_FORCED_SUBTITLES` is `True`. |
 | `SKIP_SUBTITLE_LANGUAGES` | `''` | Pipe-separated list (e.g., `eng\|spa`). Skips if any embedded subtitle stream is in one of these languages. This looks at subtitle streams, not audio. Forced streams are ignored when `IGNORE_FORCED_SUBTITLES` is `True`. |
 | `SKIP_IF_AUDIO_LANGUAGES` | `''` | Pipe-separated list (ISO 639-2). Skips if any audio track is tagged with one of these languages. |
 | `PREFERRED_AUDIO_LANGUAGES` | `eng` | Pipe-separated list, in order of preference. Sets the language Subgen transcribes: the first language in the list that has an audio track. If none match, the default audio track's language is used. See also `LIMIT_TO_PREFERRED_AUDIO_LANGUAGE`. |
@@ -459,7 +459,7 @@ Off by default. Details, setup and the meaning of each mode are in [Optional mer
 | Variable | Default | Description |
 |---|---|---|
 | `MERMEOW_MODE` | `disabled` | When to send jobs to mermeow: `disabled`, `fallback`, `overflow`, `playback` or `cloud`. |
-| `MERMEOW_URL` | *(empty)* | Your personal mermeow provider URL (`https://mermeow.com/t/sgh_...`). Anything else is rejected and the job stays local. |
+| `MERMEOW_URL` | `''` | Your personal mermeow provider URL (`https://mermeow.com/t/sgh_...`). Anything else is rejected and the job stays local. |
 | `MERMEOW_MAX_HOURS_PER_MONTH` | `20` | Local cap on audio hours sent per UTC calendar month. `0` disables spending. |
 | `MERMEOW_QUEUE_THRESHOLD` | `10` | `overflow` mode: send a job when at least this many other jobs are waiting. |
 | `MERMEOW_MAX_WAIT_MINUTES` | `15` | `overflow` mode: send a job that has waited this long. `0` turns the timer off. |
