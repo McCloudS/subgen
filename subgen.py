@@ -3295,9 +3295,14 @@ _CJK_SENTENCE_END = re.compile(r'[。！？!?…][」』）)"”]*$')
 _CJK_SOFT_BREAK = re.compile(r'[、，,；;：:]$')
 
 
+def _is_wide(char: str) -> bool:
+    """Whether a character is Chinese or Japanese (kanji, kana, full-width punctuation), not Latin, accented or not."""
+    return unicodedata.east_asian_width(char) in ('W', 'F', 'H')
+
+
 def _continues_unspaced(word: str, token: str) -> bool:
     """Whether a token without a leading space belongs to the word before it in Chinese or Japanese text."""
-    if word[-1].isascii() and word[-1].isalnum() and token[0].isascii() and token[0].isalnum():
+    if all(c.isalnum() and not _is_wide(c) for c in (word[-1], token[0])):
         return True
     return all(unicodedata.category(c) in ('Po', 'Pe', 'Pf') for c in token)
 
@@ -3310,8 +3315,9 @@ def _split_unspaced(words: list) -> list:
     def text(ws):
         out = ''
         for w in ws:
-            # a space only separates Latin words ("New York")
-            out += ' ' + w['word'] if w.get('space') and out[-1:].isascii() and out and w['word'][:1].isascii() else w['word']
+            # a space only separates Latin words ("New York", "Café Lumière")
+            spaced = w.get('space') and out and w['word'] and not _is_wide(out[-1]) and not _is_wide(w['word'][0])
+            out += ' ' + w['word'] if spaced else w['word']
         return out
 
     def soft_cut(ws, limit):
