@@ -490,6 +490,15 @@ def _persist_record(item: dict):
     return rec
 
 
+# How a file job ended. Counted in /status; nothing is persisted.
+OUTCOME_WRITTEN = "written"      # subtitle file written
+OUTCOME_NO_SPEECH = "no_speech"  # transcribed, no speech found, nothing written
+OUTCOME_FILTERED = "filtered"    # the backend heard text but the hallucination filters removed all of it
+OUTCOME_SKIPPED = "skipped"      # planned subtitle already existed when the job was dequeued
+OUTCOME_FAILED = "failed"        # an error ended the job
+_FILE_OUTCOMES = (OUTCOME_WRITTEN, OUTCOME_NO_SPEECH, OUTCOME_FILTERED, OUTCOME_SKIPPED, OUTCOME_FAILED)
+
+
 class DeduplicatedQueue(queue.PriorityQueue):
     """Queue that prevents duplicates, handles priority, and tracks status.
 
@@ -512,7 +521,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
         self._persist_saved = threading.Condition(self._lock)
         self._persist_writer = None
         # Totals since start, for /status.
-        self._counts = dict.fromkeys(("admitted", "joined", "completed", "saves", "save_failures"), 0)
+        self._counts = dict.fromkeys(("admitted", "joined", "completed", "saves", "save_failures", *_FILE_OUTCOMES), 0)
         # Read the previous run's jobs now and keep them in _persisted until restore_queue() has
         # handled each one, so a save before or during restore (watcher, HTTP request) keeps them.
         # _persist_record also drops any token an older queue file still holds.
@@ -619,13 +628,16 @@ class DeduplicatedQueue(queue.PriorityQueue):
             self._processing.add(task_id)
         return item
 
-    def mark_done(self, item, keep_record=False):
+    def mark_done(self, item, keep_record=False, outcome=None):
         """keep_record: a follow-up job for the same path (detect, then transcribe) is put next and
-        replaces the saved record, so the file is never left without either job."""
+        replaces the saved record, so the file is never left without either job.
+        outcome: a file job's OUTCOME_*, counted next to "completed"."""
         with self._lock:
             task_id = item["path"]
             self._processing.discard(task_id)
             self._counts["completed"] += 1
+            if outcome in _FILE_OUTCOMES:
+                self._counts[outcome] += 1
             if not keep_record and self._persisted.pop(task_id, None) is not None:
                 self._schedule_save_locked()
 
@@ -677,11 +689,20 @@ task_queue = DeduplicatedQueue(persist_path=queue_file)
 # TRANSCRIPTION WORKER
 # ============================================================================
 
+def _log_worker_finish(task_type, display_name, start_time, outcome):
+    m, s = divmod(int(time.time() - start_time), 60)
+    remaining_queued = len(task_queue.get_queued_tasks())
+    logging.info(f"WORKER FINISH: [{task_type.upper():<10}] {display_name:^40} in {m}m {s}s | {outcome + ' | ' if outcome else ''}Remaining: {remaining_queued} queued")
+
+
 def transcription_worker():
     """Main worker thread with centralized logging and status tracking."""
     while True:
         task = None
         next_task = None
+        outcome = None
+        start_time = None
+        finish_logged = False
         try:
             task = task_queue.get(block=True, timeout=1)
             task_type = task.get("type", "transcribe")
@@ -698,16 +719,20 @@ def transcription_worker():
                 if "audio_content" in task: 
                     detect_language_from_upload(task)
                 else: 
+                    outcome = OUTCOME_FAILED  # a file job; cleared below once the hand-off task exists
                     # Capture the transcription task to queue later
                     next_task = detect_language_task(task['path'], original_task_data=task)
+                    outcome = None
             elif task_type == "asr":
                 asr_task_worker(task)
             else: # transcribe
+                outcome = OUTCOME_FAILED  # replaced below unless an exception escapes
                 # An upload waiting on this path asked for a transcription: run it even if a subtitle appeared.
                 if not _result_awaited(task['path']) and _planned_subtitle_exists(task['path'], task['force_language'], task['transcribe_or_translate']):
+                    outcome = OUTCOME_SKIPPED
                     logging.info(f"Skipping {display_name}: a subtitle appeared while the job waited in the queue.")
                 else:
-                    gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'), job=task)
+                    outcome = gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'), job=task)
                 
                 # --- METADATA REFRESH LOGIC ---
                 # Also runs for a skipped job: the subtitle that appeared is new to the media server.
@@ -727,10 +752,8 @@ def transcription_worker():
                 # ------------------------------
             
             # Status for FINISH log
-            elapsed = time.time() - start_time
-            m, s = divmod(int(elapsed), 60)
-            remaining_queued = len(task_queue.get_queued_tasks())
-            logging.info(f"WORKER FINISH: [{task_type.upper():<10}] {display_name:^40} in {m}m {s}s | Remaining: {remaining_queued} queued")
+            finish_logged = True
+            _log_worker_finish(task_type, display_name, start_time, outcome)
 
         except queue.Empty:
             continue
@@ -738,7 +761,10 @@ def transcription_worker():
             logging.error(f"Error processing task: {e}", exc_info=True)
         finally:
             if task:
-                task_queue.mark_done(task, keep_record=bool(next_task))
+                if start_time is not None and not finish_logged:
+                    # An exception escaped the job; the finish line still goes out.
+                    _log_worker_finish(task_type, display_name, start_time, OUTCOME_FAILED)
+                task_queue.mark_done(task, keep_record=bool(next_task), outcome=outcome)
 
                 # Now that the detect task is removed from processing, it's safe to queue the transcription
                 if next_task:
@@ -878,6 +904,7 @@ class TranscriptionResult:
     language: str = ""
     quality: dict = None  # whisper.cpp only: per-job summary from _quality_report()
     model: str = ""       # set when the model isn't WHISPER_MODEL (Cohere Transcribe)
+    raw_cues: int = 0     # cues the backend produced before filtering; segments empty with raw_cues > 0 means filtered out
 
 _SENTENCE_END     = re.compile(r'[.!?][\'")\]]*$')
 _ABBREV           = re.compile(r'^(?:Mr|Mrs|Ms|Dr|Prof|St|Ave|vs|etc|Jr|Sr|Lt|Sgt|Cpl|Pfc|Pvt|Cpt|Col|Gen|Adm|Rev|Hon|Gov|Sen|Rep|Pres|Mt|Ft|Dept|Assoc|Corp|Inc|Ltd|Co|Bros|Blvd|Rd|Ln|Pkwy|Sq|Bldg|Apt|Ste|No|Vol|Fig|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.$', re.IGNORECASE)
@@ -1960,7 +1987,7 @@ def _mermeow_request(audio, task, language):
         if not (isinstance(cue["text"], str) and math.isfinite(cue["end"]) and
                 0 <= cue["start"] < cue["end"]):
             raise ValueError("Invalid subtitle cue")
-    return TranscriptionResult(segments=segments, language=body["language"])
+    return TranscriptionResult(segments=segments, language=body["language"], raw_cues=len(segments))
 
 
 def _route_transcription(local, audio, task, language, job):
@@ -3526,7 +3553,10 @@ def _try_cohere(audio_bytes: bytes, task: str, language: str, display_name: str)
         quality = _quality_report(segments, _wav_duration(audio_bytes), {}, display_name)
         for seg in segments:
             seg.pop('p', None)
-        return TranscriptionResult(segments=segments, language=language, quality=quality, model=name), language
+        # A segment counts as heard if it has text or decoded words, which the filters can drop.
+        raw_cues = sum(1 for seg in data.get('transcription', [])
+                       if seg.get('text', '').strip() or any(w.get('text', '').strip() for w in seg.get('words') or []))
+        return TranscriptionResult(segments=segments, language=language, quality=quality, model=name, raw_cues=raw_cues), language
     except Exception as e:
         logging.warning(f"Cohere Transcribe failed for {display_name} ({e}); using Whisper instead")
         return None, language
@@ -3594,6 +3624,11 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
         detected_language = data.get('result', {}).get('language', language or '')
         transcription = data.get('transcription', [])
         removed, speech = {}, None
+        # A segment counts as heard if it has text or real (non-special) tokens, which the filters can drop.
+        raw_cues = sum(1 for seg in transcription
+                       if seg.get('text', '').strip()
+                       or any(t.get('text', '').strip() and not _WCP_SPECIAL_TOKEN.match(t['text'].strip())
+                              for t in seg.get('tokens') or []))
         if hallucination_filter:
             transcription, removed["loops"] = _drop_loop_segments(transcription)
             if speech_check:
@@ -3633,7 +3668,7 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
         quality = _quality_report(segments, _wav_duration(audio_bytes), removed, display_name)
         for seg in segments:
             seg.pop("p", None)  # internal; outputs carry only start/end/text
-        return TranscriptionResult(segments=segments, language=detected_language, quality=quality)
+        return TranscriptionResult(segments=segments, language=detected_language, quality=quality, raw_cues=raw_cues)
 
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -3917,7 +3952,7 @@ def send_completion_webhook(source_file_path: str, subtitle_file_path: str, lang
     except Exception as e:
         logging.error(f"Failed to send completion webhook: {e}")
 
-def gen_subtitles(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, audio_tracks=None, job=None) -> None:
+def gen_subtitles(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, audio_tracks=None, job=None) -> str:
     """Generates subtitles for a video file.
 
     Args:
@@ -3925,6 +3960,12 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         transcription_type: str - The type of transcription or translation to perform.
         force_language: LanguageCode - The language to force for transcription or translation.
         audio_tracks: Pre-fetched audio track list; fetched from file if not provided.
+
+    Returns:
+        OUTCOME_WRITTEN once the subtitle file exists (a failing completion webhook does not
+        change that), OUTCOME_NO_SPEECH if the backend returned no cues at all,
+        OUTCOME_FILTERED if it returned cues and the filters removed every one, or
+        OUTCOME_FAILED if an error ended the job.
     """
 
     try:
@@ -3970,6 +4011,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
                 result = TranscriptionResult(
                     segments=split_segments(words, display_name, 'en' if transcription_type == 'translate' else info.language),
                     language=info.language,
+                    raw_cues=sum(1 for seg in fw_segments if seg.text.strip() or any(w.word.strip() for w in seg.words or [])),
                 )
             return result
 
@@ -3978,9 +4020,16 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
             transcription_type, force_language.to_iso_639_1() or None, job or {})
 
         if not result.segments:
-            logging.info(f"No speech found in {display_name}; no subtitle written.")
+            # Only a backend that returned nothing at all found no speech. If it heard text and the
+            # filters removed every cue, that is a different result and must not be remembered as silence.
+            if result.raw_cues:
+                logging.info(f"All {result.raw_cues} cues in {display_name} were removed by the subtitle filters; no subtitle written.")
+                outcome = OUTCOME_FILTERED
+            else:
+                logging.info(f"No speech found in {display_name}; no subtitle written.")
+                outcome = OUTCOME_NO_SPEECH
             _publish_result(file_path, result)
-            return
+            return outcome
 
         appendLine(result)
 
@@ -4000,11 +4049,13 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
 
         # Provide the generated subtitle result to any waiting ASR endpoint requests
         _publish_result(file_path, result)
+        return OUTCOME_WRITTEN
 
     except Exception as e:
         logging.error(f"Error processing or transcribing {file_path} in {force_language}: {e}")
         # FIX: Inform waiting ASR endpoint requests of the error so they don't hang
         _publish_result(file_path, error=str(e))
+        return OUTCOME_FAILED
 
     finally:
         delete_model()
