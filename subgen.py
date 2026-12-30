@@ -189,6 +189,7 @@ hallucination_filter = convert_to_bool(os.getenv('HALLUCINATION_FILTER', True))
 speech_check = convert_to_bool(os.getenv('SPEECH_CHECK', True))
 whisper_cpp_dtw = convert_to_bool(os.getenv('WHISPER_CPP_DTW', False))
 whisper_cpp_model = os.getenv('WHISPER_CPP_MODEL', '')
+ggml_backend = os.getenv('GGML_BACKEND', '').lower()  # which build of whisper.cpp this image runs
 whisper_cpp_repo = os.getenv('WHISPER_CPP_REPO', '')
 whisper_cli_path = os.getenv('WHISPER_CLI_PATH', 'whisper-cli')
 # Keep the whisper.cpp model loaded in a long-running whisper-server instead of starting whisper-cli
@@ -279,6 +280,7 @@ skip_audio_languages = ([LanguageCode.from_string(code) for code in get_env_with
 subtitle_language_naming_type = os.getenv('SUBTITLE_LANGUAGE_NAMING_TYPE', 'ISO_639_2_B')
 only_match_subgen_subtitles = get_env_with_fallback('SKIP_ONLY_SUBGEN_SUBTITLES', 'ONLY_SKIP_IF_SUBGEN_SUBTITLE', False, convert_to_bool)
 skip_unknown_language = convert_to_bool(os.getenv('SKIP_UNKNOWN_LANGUAGE', False))
+skip_no_speech_files = convert_to_bool(os.getenv('SKIP_NO_SPEECH_FILES', True))
 skip_if_no_audio_language_but_subtitles_exist = get_env_with_fallback('SKIP_IF_NO_LANGUAGE_BUT_SUBTITLES_EXIST', 'SKIP_IF_LANGUAGE_IS_NOT_SET_BUT_SUBTITLES_EXIST', False, convert_to_bool)
 ignore_forced_subtitles = convert_to_bool(os.getenv('IGNORE_FORCED_SUBTITLES', True))
 should_whisper_detect_audio_language = convert_to_bool(os.getenv('SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE', False))
@@ -492,8 +494,8 @@ def _persist_record(item: dict):
 
 # How a file job ended. Counted in /status; nothing is persisted.
 OUTCOME_WRITTEN = "written"      # subtitle file written
-OUTCOME_NO_SPEECH = "no_speech"  # transcribed, no speech found, nothing written
-OUTCOME_FILTERED = "filtered"    # the backend heard text but the hallucination filters removed all of it
+OUTCOME_NO_SPEECH = "no_speech"  # transcribed, no speech found (no cues, or every cue over silence), nothing written
+OUTCOME_FILTERED = "filtered"    # the backend heard text over sound but the hallucination filters removed all of it
 OUTCOME_SKIPPED = "skipped"      # planned subtitle already existed when the job was dequeued
 OUTCOME_FAILED = "failed"        # an error ended the job
 _FILE_OUTCOMES = (OUTCOME_WRITTEN, OUTCOME_NO_SPEECH, OUTCOME_FILTERED, OUTCOME_SKIPPED, OUTCOME_FAILED)
@@ -727,13 +729,30 @@ def transcription_worker():
                 asr_task_worker(task)
             else: # transcribe
                 outcome = OUTCOME_FAILED  # replaced below unless an exception escapes
+                identity = None
                 # An upload waiting on this path asked for a transcription: run it even if a subtitle appeared.
                 if not _result_awaited(task['path']) and _planned_subtitle_exists(task['path'], task['force_language'], task['transcribe_or_translate']):
                     outcome = OUTCOME_SKIPPED
                     logging.info(f"Skipping {display_name}: a subtitle appeared while the job waited in the queue.")
                 else:
+                    if skip_no_speech_files:
+                        identity = _file_identity(task['path'])  # the file the job transcribes
                     outcome = gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'), job=task)
                 
+                if outcome == OUTCOME_WRITTEN:
+                    probe_cache.clear_no_speech(task['path'])  # whatever the setting: the file has speech now
+                elif outcome == OUTCOME_NO_SPEECH and identity is not None:
+                    # Only an empty result from a local engine is remembered (not "filtered"), keyed by the
+                    # engine that produced it, and only for the file as it was before the job.
+                    engine = task.get('engine')
+                    inputs = _no_speech_inputs(task, engine) if engine in _LOCAL_ENGINES else None
+                    if inputs is None:
+                        logging.debug(f"Not recording no speech for {display_name}: the run can't be identified (engine '{engine}').")
+                    elif _file_identity(task['path']) != identity:
+                        logging.debug(f"Not recording no speech for {display_name}: the file changed during the job.")
+                    else:
+                        probe_cache.record_no_speech(task['path'], *identity, inputs)
+
                 # --- METADATA REFRESH LOGIC ---
                 # Also runs for a skipped job: the subtitle that appeared is new to the media server.
                 if 'plex_item_id' in task:
@@ -904,7 +923,9 @@ class TranscriptionResult:
     language: str = ""
     quality: dict = None  # whisper.cpp only: per-job summary from _quality_report()
     model: str = ""       # set when the model isn't WHISPER_MODEL (Cohere Transcribe)
+    engine: str = ""      # what produced this result: whispercpp, faster-whisper, cohere or mermeow
     raw_cues: int = 0     # cues the backend produced before filtering; segments empty with raw_cues > 0 means filtered out
+    over_silence: bool = False  # whisper.cpp only: every cue the backend produced sat on silent audio
 
 _SENTENCE_END     = re.compile(r'[.!?][\'")\]]*$')
 _ABBREV           = re.compile(r'^(?:Mr|Mrs|Ms|Dr|Prof|St|Ave|vs|etc|Jr|Sr|Lt|Sgt|Cpl|Pfc|Pvt|Cpt|Col|Gen|Adm|Rev|Hon|Gov|Sen|Rep|Pres|Mt|Ft|Dept|Assoc|Corp|Inc|Ltd|Co|Bros|Blvd|Rd|Ln|Pkwy|Sq|Bldg|Apt|Ste|No|Vol|Fig|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.$', re.IGNORECASE)
@@ -1987,7 +2008,7 @@ def _mermeow_request(audio, task, language):
         if not (isinstance(cue["text"], str) and math.isfinite(cue["end"]) and
                 0 <= cue["start"] < cue["end"]):
             raise ValueError("Invalid subtitle cue")
-    return TranscriptionResult(segments=segments, language=body["language"], raw_cues=len(segments))
+    return TranscriptionResult(segments=segments, language=body["language"], raw_cues=len(segments), engine="mermeow")
 
 
 def _route_transcription(local, audio, task, language, job):
@@ -2358,6 +2379,7 @@ def detect_language_task(path, original_task_data=None):
     Returns the task data to be queued for transcription.
     """
     detected_language = LanguageCode.NONE
+    detect_failed = False
     
     try:
         logging.info(
@@ -2384,6 +2406,7 @@ def detect_language_task(path, original_task_data=None):
 
     except Exception as e:
         logging.error(f"Error detecting language for file: {e}", exc_info=True)
+        detect_failed = True
         
     finally:
         delete_model()
@@ -2393,8 +2416,11 @@ def detect_language_task(path, original_task_data=None):
         'path': path,
         'type': 'transcribe',
         'transcribe_or_translate': transcribe_or_translate,
-        'force_language': detected_language
+        'force_language': detected_language,
+        'language_detected': True,  # the language came from detection, not from the file's tags or a request
     }
+    if detect_failed or not detected_language:  # raised, or came back as a code that isn't a language
+        task_data['detect_failed'] = True  # no language was found; a no-speech result isn't remembered
     
     # Carry over metadata (Plex IDs, etc.) from the original task
     if original_task_data:
@@ -3108,36 +3134,51 @@ def _wav_duration(audio_bytes: bytes) -> float:
         return 0.0
 
 
-def _drop_silent_segments(segments: list, audio_bytes: bytes, display_name: str = "") -> list:
-    """Drop cues whose stretch of audio is effectively silent.
+def _silent_windows(windows: list, audio_bytes: bytes, display_name: str = "") -> Optional[list]:
+    """For each (start, end) in seconds, whether the audio there is effectively silent.
 
-    Whisper reliably invents text over silence ("Thank you.", "you"): a 60-second silent clip
-    came back as two "Thank you." cues. Only 16-bit WAV input is checked (what subgen produces
-    for whisper.cpp); anything else is returned unchanged. Every 16th sample is enough to tell
-    silence from sound and keeps a feature-length film to about a second."""
+    Only 16-bit WAV input is checked (what subgen produces for whisper.cpp); for anything else, or
+    audio that can't be read, returns None. Every 16th sample is enough to tell silence from sound
+    and keeps a feature-length film to about a second."""
     import array
-    if not segments or not audio_bytes or audio_bytes[:4] != b'RIFF':
-        return segments
+    if not audio_bytes or audio_bytes[:4] != b'RIFF':
+        return None
     try:
         with wave.open(io.BytesIO(audio_bytes)) as wf:
             rate, width, channels = wf.getframerate(), wf.getsampwidth(), wf.getnchannels()
             if width != 2:
-                return segments
+                return None
             samples = array.array('h')
             samples.frombytes(wf.readframes(wf.getnframes()))
         if sys.byteorder == 'big':
             samples.byteswap()
     except Exception as e:
         logging.debug(f"Silence check skipped for {display_name}: {e}")
-        return segments
+        return None
     step = 16 * channels
     threshold = (_SILENCE_RMS * 32768.0) ** 2
-    kept = []
-    for seg in segments:
-        lo = int(seg["start"] * rate) * channels
-        hi = max(int(seg["end"] * rate) * channels, lo + 1)
+    silent = []
+    for start, end in windows:
+        lo = int(start * rate) * channels
+        hi = max(int(end * rate) * channels, lo + 1)
         window = samples[lo:hi:step]
-        if len(window) and sum(x * x for x in window) / len(window) < threshold:
+        silent.append(bool(len(window)) and sum(x * x for x in window) / len(window) < threshold)
+    return silent
+
+
+def _drop_silent_segments(segments: list, audio_bytes: bytes, display_name: str = "") -> list:
+    """Drop cues whose stretch of audio is effectively silent.
+
+    Whisper reliably invents text over silence ("Thank you.", "you"): a 60-second silent clip
+    came back as two "Thank you." cues."""
+    if not segments:
+        return segments
+    silent = _silent_windows([(seg["start"], seg["end"]) for seg in segments], audio_bytes, display_name)
+    if silent is None:
+        return segments
+    kept = []
+    for seg, quiet in zip(segments, silent):
+        if quiet:
             logging.debug(f"Dropped cue over silence in {display_name}: {seg['text']!r}")
             continue
         kept.append(seg)
@@ -3533,10 +3574,15 @@ def _cohere_transcribe(cli: str, model_path: str, audio_bytes: bytes, language: 
             return _get_cohere_server(cli, model_path).transcribe(audio_bytes, language, timeout)
 
 
+def _cohere_may_take(task: str, language: str) -> bool:
+    """Would Cohere try this job? Whether it succeeds, or detects a language it doesn't know, is only seen later."""
+    return bool(cohere_model) and task == 'transcribe' and not (language and language not in _COHERE_LANGUAGES)
+
+
 def _try_cohere(audio_bytes: bytes, task: str, language: str, display_name: str) -> tuple:
     """(TranscriptionResult or None, language). None means Whisper should do this job: Cohere is off, doesn't
     know the language, can't translate, or failed. The language comes back so it isn't detected twice."""
-    if not cohere_model or task != 'transcribe' or (language and language not in _COHERE_LANGUAGES):
+    if not _cohere_may_take(task, language):
         return None, language
     setup = _cohere_setup()
     if setup is None:
@@ -3562,7 +3608,8 @@ def _try_cohere(audio_bytes: bytes, task: str, language: str, display_name: str)
         # A segment counts as heard if it has text or decoded words, which the filters can drop.
         raw_cues = sum(1 for seg in data.get('transcription', [])
                        if seg.get('text', '').strip() or any(w.get('text', '').strip() for w in seg.get('words') or []))
-        return TranscriptionResult(segments=segments, language=language, quality=quality, model=name, raw_cues=raw_cues), language
+        return TranscriptionResult(segments=segments, language=language, quality=quality, model=name, raw_cues=raw_cues,
+                                   engine="cohere"), language
     except Exception as e:
         logging.warning(f"Cohere Transcribe failed for {display_name} ({e}); using Whisper instead")
         return None, language
@@ -3631,10 +3678,11 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
         transcription = data.get('transcription', [])
         removed, speech = {}, None
         # A segment counts as heard if it has text or real (non-special) tokens, which the filters can drop.
-        raw_cues = sum(1 for seg in transcription
-                       if seg.get('text', '').strip()
-                       or any(t.get('text', '').strip() and not _WCP_SPECIAL_TOKEN.match(t['text'].strip())
-                              for t in seg.get('tokens') or []))
+        heard = [seg for seg in transcription
+                 if seg.get('text', '').strip()
+                 or any(t.get('text', '').strip() and not _WCP_SPECIAL_TOKEN.match(t['text'].strip())
+                        for t in seg.get('tokens') or [])]
+        raw_cues = len(heard)
         if hallucination_filter:
             transcription, removed["loops"] = _drop_loop_segments(transcription)
             if speech_check:
@@ -3674,7 +3722,17 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
         quality = _quality_report(segments, _wav_duration(audio_bytes), removed, display_name)
         for seg in segments:
             seg.pop("p", None)  # internal; outputs carry only start/end/text
-        return TranscriptionResult(segments=segments, language=detected_language, quality=quality, raw_cues=raw_cues)
+        # When every cue was removed, check the audio under each cue Whisper returned, whichever filter
+        # removed it (the speech check usually takes "Thank you." over silence before the silence check
+        # sees it). If all of it is silent, the file has no speech; text invented over sound stays filtered.
+        over_silence = False
+        if heard and not segments:
+            windows = [(seg.get('offsets', {}).get('from', 0) / 1000.0, seg.get('offsets', {}).get('to', 0) / 1000.0)
+                       for seg in heard]
+            silent = _silent_windows(windows, audio_bytes, display_name)
+            over_silence = bool(silent) and all(silent)
+        return TranscriptionResult(segments=segments, language=detected_language, quality=quality, raw_cues=raw_cues,
+                                   over_silence=over_silence, engine="whispercpp")
 
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -3969,8 +4027,9 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
 
     Returns:
         OUTCOME_WRITTEN once the subtitle file exists (a failing completion webhook does not
-        change that), OUTCOME_NO_SPEECH if the backend returned no cues at all,
-        OUTCOME_FILTERED if it returned cues and the filters removed every one, or
+        change that), OUTCOME_NO_SPEECH if the backend returned no cues at all or every cue
+        sat on silent audio, OUTCOME_FILTERED if the filters removed every cue and some were
+        over sound, or
         OUTCOME_FAILED if an error ended the job.
     """
 
@@ -3982,6 +4041,14 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
         is_audio_file = is_audio_file_extension(file_extension)
 
         extracted_audio_file = handle_multiple_audio_tracks(file_path, force_language, audio_tracks=audio_tracks)
+        if job is not None:
+            # A no-speech result is only remembered for the audio track the key names. With several tracks,
+            # that is the track chosen without the detected language, and extraction must have worked.
+            tracks = audio_tracks if audio_tracks is not None else get_audio_tracks(file_path)
+            chosen = _chosen_audio_track(tracks, force_language)
+            keyed = _chosen_audio_track(tracks, LanguageCode.NONE if job.get('language_detected') else force_language)
+            if chosen is not None and (not extracted_audio_file or keyed is None or keyed['index'] != chosen['index']):
+                job['track_fallback'] = True
         display_name = os.path.basename(file_path)
 
         def local():
@@ -4018,6 +4085,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
                     segments=split_segments(words, display_name, 'en' if transcription_type == 'translate' else info.language),
                     language=info.language,
                     raw_cues=sum(1 for seg in fw_segments if seg.text.strip() or any(w.word.strip() for w in seg.words or [])),
+                    engine="faster-whisper",
                 )
             return result
 
@@ -4025,12 +4093,20 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
             local, lambda: _mermeow_pcm(extracted_audio_file or _media_file_to_wav(file_path)),
             transcription_type, force_language.to_iso_639_1() or None, job or {})
 
+        if job is not None:
+            job['engine'] = result.engine  # for the worker, which records a no-speech result by engine
+
         if not result.segments:
-            # Only a backend that returned nothing at all found no speech. If it heard text and the
-            # filters removed every cue, that is a different result and must not be remembered as silence.
-            if result.raw_cues:
+            # No speech: the backend returned nothing, or every cue it returned sat on silent audio
+            # (Whisper's "Thank you." over silence). Text the filters removed over sound, such as loops
+            # or invented credits over music, is a different result and must not be remembered as silence.
+            if result.raw_cues and not result.over_silence:
                 logging.info(f"All {result.raw_cues} cues in {display_name} were removed by the subtitle filters; no subtitle written.")
                 outcome = OUTCOME_FILTERED
+            elif result.raw_cues:
+                logging.info(f"No speech found in {display_name}: all {result.raw_cues} cues Whisper returned were over silence; "
+                             "no subtitle written.")
+                outcome = OUTCOME_NO_SPEECH
             else:
                 logging.info(f"No speech found in {display_name}; no subtitle written.")
                 outcome = OUTCOME_NO_SPEECH
@@ -4111,6 +4187,14 @@ def name_subtitle(file_path: str, language: LanguageCode) -> str:
     
     return f"{os.path.splitext(file_path)[0]}{subgen_part}{model_part}.{lang_part}.srt"
     
+def _chosen_audio_track(audio_tracks, language):
+    """The track handle_multiple_audio_tracks extracts: None for a file with at most one audio track
+    (the default track is used), else the track of the language, falling back to the first non-commentary one."""
+    if len(audio_tracks) <= 1:
+        return None
+    audio_track = get_audio_track_by_language(audio_tracks, language) if language is not None else None
+    return audio_track or next((t for t in audio_tracks if not t.get('commentary')), audio_tracks[0])
+
 def handle_multiple_audio_tracks(file_path: str, language: LanguageCode | None = None, audio_tracks=None) -> bytes | None:
     """
     Handles the possibility of a media file having multiple audio tracks.
@@ -4138,11 +4222,7 @@ def handle_multiple_audio_tracks(file_path: str, language: LanguageCode | None =
             + "\n".join([f"  - {track['index']}: {track['codec']} {track['language']} {('default' if track['default'] else '')}" for track in audio_tracks])
         )
 
-        audio_track = None
-        if language is not None:
-            audio_track = get_audio_track_by_language(audio_tracks, language)
-        if audio_track is None:
-            audio_track = next((t for t in audio_tracks if not t.get('commentary')), audio_tracks[0])
+        audio_track = _chosen_audio_track(audio_tracks, language)
         lang = audio_track['language']
         logging.info(f"Using audio track {audio_track['index']} ({lang.to_name() if hasattr(lang, 'to_name') else lang}, "
                      f"{audio_track.get('codec', '?')}) of {len(audio_tracks)} for {os.path.basename(file_path)}")
@@ -4265,6 +4345,63 @@ def choose_transcribe_language(file_path, forced_language, audio_tracks=None):
     return LanguageCode.NONE
     
 
+def _file_identity(path: str):
+    """(size, mtime_ns) of path, or None if it can't be stat'ed."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+# Settings that change what an engine returns for the same audio. A no-speech record is only valid while all
+# of these are unchanged. Found by following _route_transcription into _transcribe_whispercpp (command line,
+# whisper-server fields, DTW, VAD and the speech check), _try_cohere/_run_crispasr, and the faster-whisper
+# model load and transcribe() call in gen_subtitles (including SUBGEN_KWARGS). The Cohere settings are not here:
+# a job Cohere may take never uses a record (_cohere_may_take). Left out because they only
+# change speed or limits: WHISPER_THREADS, CONCURRENT_TRANSCRIPTIONS, timeouts, model cleanup and
+# the subtitle layout settings (line length, cue length), which never turn a result with cues into none.
+# The model (WHISPER_MODEL, WHISPER_CPP_MODEL, MODEL_PATH) is left out on purpose: a new model doesn't bring
+# back files that have a record; see SKIP_NO_SPEECH_FILES for how to run them again.
+_NO_SPEECH_SETTINGS = (
+    'whisper_cpp_dtw', 'whisper_cpp_server', 'whisper_cpp_device',
+    'whisper_cli_path', 'whisper_server_path', 'whisper_cpp_vad_model', '_vad_cli_path', 'ggml_backend',
+    'transcribe_device', 'compute_type', 'kwargs', 'vad_filter', 'vad_threshold', 'hallucination_filter',
+    'speech_check',
+)
+# Cohere is left out: it can fall back to Whisper at run time, so what ran can't be told from what was planned.
+_LOCAL_ENGINES = ('whispercpp', 'faster-whisper')
+
+
+def _no_speech_inputs(task: dict, engine: str = None):
+    """What decides the transcription of a job, as a string: a no-speech record only holds for the same inputs.
+    task has the job's transcribe_or_translate, force_language, audio_tracks, language_detected, detect_failed
+    and track_fallback, which a queued job and the admission check in gen_subtitles_queue both know (the last
+    is only set once the job has run). engine is the engine that produced the result when recording.
+
+    None means a record can't be trusted for this job, so none is made or used: MERMEOW_MODE is on (a job may
+    go to a service whose settings aren't visible), Cohere may take the job (it can fall back to Whisper), the
+    language detection failed, or a different audio track than the keyed one was transcribed. The model is not
+    part of the key: changing it doesn't bring back files that have a record (see SKIP_NO_SPEECH_FILES)."""
+    mode = task.get('transcribe_or_translate') or transcribe_or_translate
+    # A detected language is keyed as no language: admission can't know it, and sees the untagged file.
+    language = LanguageCode.NONE if task.get('language_detected') else task.get('force_language') or LanguageCode.NONE
+    lang = language.to_iso_639_1() or ''
+    if (_mermeow_mode() != 'disabled' or _cohere_may_take(mode, lang) or task.get('detect_failed')
+            or task.get('track_fallback')):
+        return None
+    track = _chosen_audio_track(task.get('audio_tracks') or [], language)
+    if lang:
+        detect = 'none'
+    else:
+        detect = f"on:{detect_language_length}:{detect_language_offset}" if should_whisper_detect_audio_language else 'off'
+    values = {name: globals()[name] for name in _NO_SPEECH_SETTINGS}
+    digest = hashlib.sha256(json.dumps(values, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    engine = engine or ('whispercpp' if transcribe_backend == 'whispercpp' else 'faster-whisper')
+    return (f"engine={engine};task={mode};lang={lang};track={track['index'] if track else ''};"
+            f"detect={detect};settings={digest}")
+
+
 class _ProbeCache:
     """
     Probes each media file once with ffprobe and caches the stream facts the skip checks read.
@@ -4276,14 +4413,21 @@ class _ProbeCache:
     to configure(), next to the models by default (PROBE_CACHE_PATH, see _resolve_probe_cache_path).
     Any sqlite error logs one warning and falls back to the memo for the rest of the process.
     Failed probes are never cached.
+
+    The same store also remembers files where a transcription found no speech (no_speech table), keyed
+    like the probe rows and valid only for the same size, mtime_ns and model. Those records are kept in
+    memory too, so with no store (PROBE_CACHE_PATH=none, an unreliable filesystem, or a sqlite error)
+    they last for the run only.
     """
     SCHEMA_VERSION = "1"
+    NO_SPEECH_VERSION = "1"  # versioned apart from probe, so rebuilding one table never costs the other's rows
     MEMO_SIZE = 4096
 
     def __init__(self):
         self._lock = threading.Lock()
         self._memo = OrderedDict()
         self._inflight = {}  # path -> Event set when the probe running in some thread finishes
+        self._no_speech = {}  # path -> (size, mtime_ns, model); mirrors the no_speech table
         self._db_path = ""
         self._db = None
         self._db_failed = False
@@ -4294,6 +4438,7 @@ class _ProbeCache:
             self._close_db()
             self._db_path, self._db_failed = db_path or "", False
             self._memo.clear()
+            self._no_speech.clear()
 
     def _close_db(self) -> None:
         if self._db is not None:
@@ -4335,6 +4480,13 @@ class _ProbeCache:
                         db.execute("DROP TABLE IF EXISTS probe")
                         db.execute("CREATE TABLE probe (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, facts TEXT)")
                         db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (self.SCHEMA_VERSION,))
+                    # Added without a SCHEMA_VERSION bump so a cache file from an older release keeps its probe rows.
+                    row = db.execute("SELECT value FROM meta WHERE key='no_speech_version'").fetchone()
+                    if row is None or row[0] != self.NO_SPEECH_VERSION:
+                        db.execute("DROP TABLE IF EXISTS no_speech")
+                        db.execute("CREATE TABLE no_speech "
+                                   "(path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, inputs TEXT, recorded_at INTEGER)")
+                        db.execute("INSERT OR REPLACE INTO meta VALUES ('no_speech_version', ?)", (self.NO_SPEECH_VERSION,))
                     db.execute("COMMIT")
                 except Exception:
                     db.execute("ROLLBACK")
@@ -4435,6 +4587,59 @@ class _ProbeCache:
                 if self._inflight.get(path) is done:
                     del self._inflight[path]
             done.set()
+
+    def record_no_speech(self, path: str, size: int, mtime_ns: int, inputs: str) -> None:
+        """Remember that transcribing path with these inputs (see _no_speech_inputs) found no speech.
+        size and mtime_ns are the file's identity from before the job ran."""
+        with self._lock:
+            self._no_speech[path] = (size, mtime_ns, inputs)
+            db = self._get_db()
+            if db is not None:
+                try:
+                    db.execute("INSERT OR REPLACE INTO no_speech VALUES (?, ?, ?, ?, ?)",
+                               (path, size, mtime_ns, inputs, int(time.time())))
+                    db.commit()
+                except Exception as e:
+                    self._disable_db(e)
+
+    def clear_no_speech(self, path: str) -> None:
+        """Forget any no-speech record for path."""
+        with self._lock:
+            self._clear_no_speech_locked(path)
+
+    def _clear_no_speech_locked(self, path: str) -> None:
+        self._no_speech.pop(path, None)
+        db = self._get_db()
+        if db is not None:
+            try:
+                db.execute("DELETE FROM no_speech WHERE path=?", (path,))
+                db.commit()
+            except Exception as e:
+                self._disable_db(e)
+
+    def no_speech_recorded(self, path: str, inputs: str) -> bool:
+        """True if path was transcribed with the same inputs before and had no speech, and is still the
+        same file (size and mtime_ns). A record for a changed file or other inputs is deleted."""
+        identity = _file_identity(path)
+        if identity is None:
+            return False
+        with self._lock:
+            rec = self._no_speech.get(path)
+            if rec is None:
+                db = self._get_db()
+                if db is not None:
+                    try:
+                        row = db.execute("SELECT size, mtime_ns, inputs FROM no_speech WHERE path=?", (path,)).fetchone()
+                        rec = tuple(row) if row else None
+                    except Exception as e:
+                        self._disable_db(e)
+            if rec is None:
+                return False
+            if rec == (*identity, inputs):
+                self._no_speech[path] = rec
+                return True
+            self._clear_no_speech_locked(path)
+            return False
 
     def _remember(self, path, size, mtime_ns, facts) -> None:
         self._memo[path] = (size, mtime_ns, facts)
@@ -4601,12 +4806,12 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
 
     force_language = choose_transcribe_language(file_path, force_language, audio_tracks=audio_tracks)
 
-    if should_skip_file(file_path, force_language, audio_langs=audio_langs):
+    if should_skip_file(file_path, force_language, audio_langs=audio_langs, transcription_type=transcription_type):
         return False
 
     # Detect audio language via Whisper if no language is known and detection is enabled
     if not force_language and should_whisper_detect_audio_language:
-        detect_task = {'path': file_path, 'type': "detect_language"}
+        detect_task = {'path': file_path, 'type': "detect_language", 'audio_tracks': audio_tracks}
         detect_task.update(task_kwargs)
         return task_queue.put(detect_task)
 
@@ -4698,7 +4903,7 @@ def _planned_subtitle_exists(file_path: str, language: LanguageCode, mode: str) 
     return _target_subtitle_exists(file_path, language)
 
 
-def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=None) -> bool:
+def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=None, transcription_type=None) -> bool:
     """
     Determines if subtitle generation should be skipped for a file.
 
@@ -4706,12 +4911,14 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
         file_path: Path to the media file.
         target_language: The desired language for transcription.
         audio_langs: Pre-fetched list of audio LanguageCodes; fetched if not provided.
+        transcription_type: The job's transcribe or translate, for check 7; the server setting if None.
 
     Returns:
         True if the file should be skipped, False otherwise.
     """
     base_name = os.path.basename(file_path)
     file_name, file_ext = os.path.splitext(base_name)
+    job_language = target_language  # the language the job would transcribe in, for check 7
     if transcribe_or_translate == 'translate':
         target_language = LanguageCode.ENGLISH  # Force our target language as english if we are translating
 
@@ -4773,6 +4980,16 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
             lang_name = external_lang.to_name()
             logging.info(f"Skipping {base_name}: External subtitles in {lang_name} already exist.")
             return True
+
+    # 7. Skip if no speech was found in this exact file before.
+    #    The inputs are built as for the job: the server's mode, the chosen language, and the tracks from the probe cache.
+    inputs = _no_speech_inputs({'transcribe_or_translate': transcription_type or transcribe_or_translate,
+                                'force_language': job_language, 'audio_tracks': get_audio_tracks(file_path)}) \
+        if skip_no_speech_files else None
+    if inputs is not None and probe_cache.no_speech_recorded(file_path, inputs):
+        logging.info(f"Skipping {base_name}: no speech was found in it before. "
+                     "Touch the file or set SKIP_NO_SPEECH_FILES=False to retry.")
+        return True
 
     return False
     
