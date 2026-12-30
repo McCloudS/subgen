@@ -81,6 +81,16 @@ def test_latin_words_keep_their_spaces(monkeypatch, tmp_path):
     assert [s["text"] for s in segments] == ["私はNew YorkでYouTubeを見\nる。"]
 
 
+def test_accented_latin_words_keep_their_spaces(monkeypatch, tmp_path):
+    segments = whispercpp(monkeypatch, tmp_path, "私", "は", " Caf", "é", " Lum", "i", "è", "re", " É", "toile", "で", "す", "。")
+    assert [s["text"].replace("\n", "") for s in segments] == ["私はCafé Lumière Étoileです。"]
+
+
+def test_spaces_between_japanese_characters_are_dropped(monkeypatch, tmp_path):
+    segments = whispercpp(monkeypatch, tmp_path, " 私", " は", " カ", " フェ", " で", " す", " 。")
+    assert [s["text"] for s in segments] == ["私はカフェです。"]
+
+
 def test_english_translation_of_japanese_speech(monkeypatch, tmp_path):
     # whisper reports the spoken language, but the text is English
     segments = whispercpp(monkeypatch, tmp_path, " We", " went", " to", " the", " mov", "ies", ".", task="translate")
