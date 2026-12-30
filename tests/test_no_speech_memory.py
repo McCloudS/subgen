@@ -266,15 +266,64 @@ def test_invented_line_over_silence_is_remembered_as_no_speech(pipeline, monkeyp
     assert not _queue(pipeline, video), "a silent file is not queued again"
 
 
-def test_invented_line_over_sound_stays_filtered(pipeline, monkeypatch, tmp_path):
+def _silero_prints(monkeypatch, tmp_path, stdout):
+    """A stand-in whisper-vad-speech-segments that prints stdout; the real _vad_speech_segments runs and parses it."""
+    cli = tmp_path / "whisper-vad-speech-segments"
+    cli.write_text("#!/bin/sh\ncat <<'OUT'\n" + stdout + "OUT\n")
+    cli.chmod(0o755)
+    monkeypatch.setattr(subgen, "_vad_cli_path", str(cli))
+    monkeypatch.setattr(subgen, "_ensure_whispercpp_vad_model", lambda: str(tmp_path / "ggml-silero.bin"))
     monkeypatch.setattr(subgen, "speech_check", True)
-    monkeypatch.setattr(subgen, "_vad_speech_segments", lambda path: [])  # music: Silero hears no speech
+
+
+NO_VOICE_LINE = "no voice was heard in it before (music or other sound only)"
+
+
+def test_invented_line_over_sound_with_no_voice_anywhere_is_remembered_as_no_voice(pipeline, monkeypatch, tmp_path):
+    _silero_prints(monkeypatch, tmp_path, "Detected 0 speech segments:\n")
+    _whisper_cli_says_thank_you(monkeypatch, tmp_path, "sine=frequency=440:sample_rate=16000")
+    video = _silent_video(tmp_path / "music.mkv")
+    _run(pipeline, video)
+    assert pipeline.counts()["no_speech"] == 1
+    assert _rows(pipeline.db) == [], "kept apart from the silent records"
+    [row] = _rows(pipeline.db, "no_voice")
+    assert row[0] == video
+    vad_env = {"WHISPER_VAD_CLI_PATH": subgen._vad_cli_path}  # part of the settings the record is keyed on
+    out = _restart(video, pipeline.db, **vad_env)
+    assert "QUEUED=False ADMITTED=0" in out and NO_VOICE_LINE in out, out
+
+    # Retrying only these, as the README says: delete the no_voice rows; silent records stay.
+    with closing(sqlite3.connect(pipeline.db)) as conn:
+        conn.execute("INSERT INTO no_speech VALUES ('/tv/silent.mkv', 1, 2, 'x', 3)")
+        conn.execute("DELETE FROM no_voice")
+        conn.commit()
+    assert [r[0] for r in _rows(pipeline.db)] == ["/tv/silent.mkv"]
+    assert "QUEUED=True ADMITTED=1" in _restart(video, pipeline.db, **vad_env)
+
+
+@pytest.mark.parametrize("silero", [
+    "Detected 1 speech segments:\nSpeech segment 0: start = 4000.00, end = 4200.00\n",  # a voice somewhere else
+    "",                                                                                 # output it can't read
+    "Speech segments: none\n",                                                         # a changed format
+], ids=["voice-elsewhere", "no-output", "unknown-format"])
+def test_invented_line_over_sound_stays_filtered_unless_silero_says_no_speech(pipeline, monkeypatch, tmp_path, silero):
+    _silero_prints(monkeypatch, tmp_path, silero)
     _whisper_cli_says_thank_you(monkeypatch, tmp_path, "sine=frequency=440:sample_rate=16000")
     video = _silent_video(tmp_path / "music.mkv")
     _run(pipeline, video)
     assert pipeline.counts()["filtered"] == 1
     assert _rows(pipeline.db) == []
     assert _queue(pipeline, video), "a file with sound under the removed line is tried again"
+
+
+def test_no_voice_needs_the_speech_check(pipeline, monkeypatch, tmp_path):
+    _silero_prints(monkeypatch, tmp_path, "Detected 0 speech segments:\n")
+    monkeypatch.setattr(subgen, "speech_check", False)
+    _whisper_cli_says_thank_you(monkeypatch, tmp_path, "sine=frequency=440:sample_rate=16000")
+    monkeypatch.setattr(subgen, "_drop_silent_segments", lambda segs, *a: [])  # some filter removes the line
+    video = _silent_video(tmp_path / "music.mkv")
+    _run(pipeline, video)
+    assert pipeline.counts()["filtered"] == 1 and _rows(pipeline.db) == []
 
 
 @pytest.mark.parametrize("change", ["cohere_model", "forced_language", "mode"])
@@ -455,6 +504,51 @@ def test_a_stale_no_speech_version_rebuilds_only_that_table(pipeline, tmp_path):
         assert conn.execute("SELECT value FROM meta WHERE key='no_speech_version'").fetchone() == (
             subgen._ProbeCache.NO_SPEECH_VERSION,)
         assert "inputs" in [c[1] for c in conn.execute("PRAGMA table_info(no_speech)")]
+
+
+def test_no_voice_records_leave_the_no_speech_table_as_the_previous_version_made_it(pipeline, monkeypatch, tmp_path):
+    # A process running the release before no_voice may share this file (a rolling upgrade or a rollback).
+    # It only knows no_speech at version 1, so that table and its version must not change.
+    _silero_prints(monkeypatch, tmp_path, "Detected 0 speech segments:\n")
+    _whisper_cli_says_thank_you(monkeypatch, tmp_path, "sine=frequency=440:sample_rate=16000")
+    music = _silent_video(tmp_path / "music.mkv")
+    _run(pipeline, music)
+    quiet = _recorded(pipeline, tmp_path, monkeypatch)
+    with closing(sqlite3.connect(pipeline.db)) as conn:
+        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        columns = [c[1] for c in conn.execute("PRAGMA table_info(no_speech)")]
+    assert meta["no_speech_version"] == "1" and meta["no_voice_version"] == "1"
+    assert columns == ["path", "size", "mtime_ns", "inputs", "recorded_at"]
+    assert [r[0] for r in _rows(pipeline.db)] == [quiet]
+    assert [r[0] for r in _rows(pipeline.db, "no_voice")] == [music]
+
+
+def test_a_file_has_one_record_whichever_reason_came_last(pipeline, tmp_path):
+    video = _silent_video(tmp_path / "a.mkv")
+    st = os.stat(video)
+    subgen.probe_cache.record_no_speech(video, st.st_size, st.st_mtime_ns, "x", "no_voice")
+    subgen.probe_cache.record_no_speech(video, st.st_size, st.st_mtime_ns, "x", "silent")
+    assert [r[0] for r in _rows(pipeline.db)] == [video] and _rows(pipeline.db, "no_voice") == []
+    subgen.probe_cache.configure(str(pipeline.db))  # a new process: read from the file, not the memo
+    assert subgen.probe_cache.no_speech_recorded(video, "x") == "silent"
+    subgen.probe_cache.clear_no_speech(video)
+    assert _rows(pipeline.db) == [] and _rows(pipeline.db, "no_voice") == []
+
+
+@pytest.mark.parametrize("valid, stale_table", [("no_voice", "no_speech"), ("silent", "no_voice")])
+def test_a_stale_row_from_another_process_does_not_delete_the_valid_one(pipeline, tmp_path, valid, stale_table):
+    # Mixed versions on one cache file: the other process wrote its own row for the path with other inputs.
+    video = _silent_video(tmp_path / "a.mkv")
+    st = os.stat(video)
+    subgen.probe_cache.record_no_speech(video, st.st_size, st.st_mtime_ns, "current", valid)
+    with closing(sqlite3.connect(pipeline.db)) as conn:
+        conn.execute(f"INSERT INTO {stale_table} VALUES (?, ?, ?, 'other-settings', 3)", (video, st.st_size, st.st_mtime_ns))
+        conn.commit()
+    subgen.probe_cache.configure(str(pipeline.db))  # a fresh process reads both rows from the file
+    assert subgen.probe_cache.no_speech_recorded(video, "current") == valid
+    valid_table = "no_voice" if valid == "no_voice" else "no_speech"
+    assert [r[0] for r in _rows(pipeline.db, valid_table)] == [video]
+    assert _rows(pipeline.db, stale_table) == [], "only the stale row is deleted"
 
 
 def test_a_cache_file_from_the_previous_release_keeps_its_probe_rows(pipeline, monkeypatch, tmp_path):

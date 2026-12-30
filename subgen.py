@@ -498,6 +498,10 @@ OUTCOME_NO_SPEECH = "no_speech"  # transcribed, no speech found (no cues, or eve
 OUTCOME_FILTERED = "filtered"    # the backend heard text over sound but the hallucination filters removed all of it
 OUTCOME_SKIPPED = "skipped"      # planned subtitle already existed when the job was dequeued
 OUTCOME_FAILED = "failed"        # an error ended the job
+
+# Why a no-speech result was remembered (no_speech.reason), so each kind can be retried on its own.
+NO_SPEECH_SILENT = "silent"      # no text, or every line Whisper returned was over silent audio
+NO_SPEECH_NO_VOICE = "no_voice"  # every line was removed and Silero heard no speech in the whole file (music, noise)
 _FILE_OUTCOMES = (OUTCOME_WRITTEN, OUTCOME_NO_SPEECH, OUTCOME_FILTERED, OUTCOME_SKIPPED, OUTCOME_FAILED)
 
 
@@ -751,7 +755,8 @@ def transcription_worker():
                     elif _file_identity(task['path']) != identity:
                         logging.debug(f"Not recording no speech for {display_name}: the file changed during the job.")
                     else:
-                        probe_cache.record_no_speech(task['path'], *identity, inputs)
+                        probe_cache.record_no_speech(task['path'], *identity, inputs,
+                                                     task.get('no_speech_reason', NO_SPEECH_SILENT))
 
                 # --- METADATA REFRESH LOGIC ---
                 # Also runs for a skipped job: the subtitle that appeared is new to the media server.
@@ -926,6 +931,7 @@ class TranscriptionResult:
     engine: str = ""      # what produced this result: whispercpp, faster-whisper, cohere or mermeow
     raw_cues: int = 0     # cues the backend produced before filtering; segments empty with raw_cues > 0 means filtered out
     over_silence: bool = False  # whisper.cpp only: every cue the backend produced sat on silent audio
+    no_voice: bool = False      # whisper.cpp only: every cue was removed and Silero heard no speech in the whole file
 
 _SENTENCE_END     = re.compile(r'[.!?][\'")\]]*$')
 _ABBREV           = re.compile(r'^(?:Mr|Mrs|Ms|Dr|Prof|St|Ave|vs|etc|Jr|Sr|Lt|Sgt|Cpl|Pfc|Pvt|Cpt|Col|Gen|Adm|Rev|Hon|Gov|Sen|Rep|Pres|Mt|Ft|Dept|Assoc|Corp|Inc|Ltd|Co|Bros|Blvd|Rd|Ln|Pkwy|Sq|Bldg|Apt|Ste|No|Vol|Fig|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.$', re.IGNORECASE)
@@ -2613,6 +2619,13 @@ def _ensure_whispercpp_vad_model() -> str:
 
 _vad_cli_path = os.getenv('WHISPER_VAD_CLI_PATH', 'whisper-vad-speech-segments')
 _VAD_SEGMENT_RE = re.compile(r"start = ([\d.]+), end = ([\d.]+)")
+_VAD_COUNT_RE = re.compile(r"Detected (\d+) speech segments")
+
+
+class _SpeechSegments(list):
+    """Speech stretches [(start, end)] from Silero. heard_none is True only when the tool itself said it
+    found no speech, so output it can't parse never passes for a file with no voice."""
+    heard_none = False
 
 
 def _vad_speech_segments(audio_path: str):
@@ -2634,7 +2647,10 @@ def _vad_speech_segments(audio_path: str):
         logging.warning(f"Speech detection failed (exit {r.returncode}); skipping the speech check")
         return None
     # the tool prints centiseconds
-    return [(float(a) / 100, float(b) / 100) for a, b in _VAD_SEGMENT_RE.findall(r.stdout)]
+    speech = _SpeechSegments((float(a) / 100, float(b) / 100) for a, b in _VAD_SEGMENT_RE.findall(r.stdout))
+    count = _VAD_COUNT_RE.search(r.stdout)
+    speech.heard_none = not speech and count is not None and int(count.group(1)) == 0
+    return speech
 
 
 def _whispercpp_device_args() -> list:
@@ -3731,8 +3747,10 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
                        for seg in heard]
             silent = _silent_windows(windows, audio_bytes, display_name)
             over_silence = bool(silent) and all(silent)
+        # Music or other sound with no voice: Silero ran on the whole track and said it found no speech at all.
+        no_voice = bool(heard) and not segments and not over_silence and getattr(speech, 'heard_none', False)
         return TranscriptionResult(segments=segments, language=detected_language, quality=quality, raw_cues=raw_cues,
-                                   over_silence=over_silence, engine="whispercpp")
+                                   over_silence=over_silence, no_voice=no_voice, engine="whispercpp")
 
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -4100,7 +4118,12 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
             # No speech: the backend returned nothing, or every cue it returned sat on silent audio
             # (Whisper's "Thank you." over silence). Text the filters removed over sound, such as loops
             # or invented credits over music, is a different result and must not be remembered as silence.
-            if result.raw_cues and not result.over_silence:
+            reason = NO_SPEECH_SILENT
+            if result.raw_cues and result.no_voice:
+                logging.info(f"No voice heard in {display_name}: speech detection found no speech anywhere and all "
+                             f"{result.raw_cues} cues Whisper returned were removed; no subtitle written.")
+                outcome, reason = OUTCOME_NO_SPEECH, NO_SPEECH_NO_VOICE
+            elif result.raw_cues and not result.over_silence:
                 logging.info(f"All {result.raw_cues} cues in {display_name} were removed by the subtitle filters; no subtitle written.")
                 outcome = OUTCOME_FILTERED
             elif result.raw_cues:
@@ -4110,6 +4133,8 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
             else:
                 logging.info(f"No speech found in {display_name}; no subtitle written.")
                 outcome = OUTCOME_NO_SPEECH
+            if job is not None:
+                job['no_speech_reason'] = reason  # for the worker, which records it with the no-speech result
             _publish_result(file_path, result)
             return outcome
 
@@ -4414,20 +4439,25 @@ class _ProbeCache:
     Any sqlite error logs one warning and falls back to the memo for the rest of the process.
     Failed probes are never cached.
 
-    The same store also remembers files where a transcription found no speech (no_speech table), keyed
-    like the probe rows and valid only for the same size, mtime_ns and model. Those records are kept in
+    The same store also remembers files where a transcription found no speech (no_speech table, or
+    no_voice for files where Silero heard no voice at all), keyed
+    like the probe rows and valid only for the same size, mtime_ns and inputs (see _no_speech_inputs), with
+    the reason it was recorded (NO_SPEECH_SILENT or NO_SPEECH_NO_VOICE). Those records are kept in
     memory too, so with no store (PROBE_CACHE_PATH=none, an unreliable filesystem, or a sqlite error)
     they last for the run only.
     """
     SCHEMA_VERSION = "1"
     NO_SPEECH_VERSION = "1"  # versioned apart from probe, so rebuilding one table never costs the other's rows
+    # no_voice rows live in their own table, so code that only knows no_speech never drops or misreads them.
+    NO_VOICE_VERSION = "1"
+    _REASON_TABLES = {NO_SPEECH_SILENT: "no_speech", NO_SPEECH_NO_VOICE: "no_voice"}
     MEMO_SIZE = 4096
 
     def __init__(self):
         self._lock = threading.Lock()
         self._memo = OrderedDict()
         self._inflight = {}  # path -> Event set when the probe running in some thread finishes
-        self._no_speech = {}  # path -> (size, mtime_ns, model); mirrors the no_speech table
+        self._no_speech = {}  # path -> (size, mtime_ns, inputs, reason); mirrors the no_speech table
         self._db_path = ""
         self._db = None
         self._db_failed = False
@@ -4481,12 +4511,13 @@ class _ProbeCache:
                         db.execute("CREATE TABLE probe (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, facts TEXT)")
                         db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (self.SCHEMA_VERSION,))
                     # Added without a SCHEMA_VERSION bump so a cache file from an older release keeps its probe rows.
-                    row = db.execute("SELECT value FROM meta WHERE key='no_speech_version'").fetchone()
-                    if row is None or row[0] != self.NO_SPEECH_VERSION:
-                        db.execute("DROP TABLE IF EXISTS no_speech")
-                        db.execute("CREATE TABLE no_speech "
-                                   "(path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, inputs TEXT, recorded_at INTEGER)")
-                        db.execute("INSERT OR REPLACE INTO meta VALUES ('no_speech_version', ?)", (self.NO_SPEECH_VERSION,))
+                    for table, version in (("no_speech", self.NO_SPEECH_VERSION), ("no_voice", self.NO_VOICE_VERSION)):
+                        row = db.execute("SELECT value FROM meta WHERE key=?", (f"{table}_version",)).fetchone()
+                        if row is None or row[0] != version:
+                            db.execute(f"DROP TABLE IF EXISTS {table}")
+                            db.execute(f"CREATE TABLE {table} "
+                                       "(path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, inputs TEXT, recorded_at INTEGER)")
+                            db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"{table}_version", version))
                     db.execute("COMMIT")
                 except Exception:
                     db.execute("ROLLBACK")
@@ -4588,17 +4619,22 @@ class _ProbeCache:
                     del self._inflight[path]
             done.set()
 
-    def record_no_speech(self, path: str, size: int, mtime_ns: int, inputs: str) -> None:
-        """Remember that transcribing path with these inputs (see _no_speech_inputs) found no speech.
-        size and mtime_ns are the file's identity from before the job ran."""
+    def record_no_speech(self, path: str, size: int, mtime_ns: int, inputs: str, reason: str = NO_SPEECH_SILENT) -> None:
+        """Remember that transcribing path with these inputs (see _no_speech_inputs) found no speech, and why
+        (NO_SPEECH_SILENT or NO_SPEECH_NO_VOICE). size and mtime_ns are the file's identity from before the job ran."""
         with self._lock:
-            self._no_speech[path] = (size, mtime_ns, inputs)
+            self._no_speech[path] = (size, mtime_ns, inputs, reason)
             db = self._get_db()
             if db is not None:
                 try:
-                    db.execute("INSERT OR REPLACE INTO no_speech VALUES (?, ?, ?, ?, ?)",
-                               (path, size, mtime_ns, inputs, int(time.time())))
-                    db.commit()
+                    db.execute("BEGIN")
+                    for r, table in self._REASON_TABLES.items():  # a path has at most one record
+                        if r == reason:
+                            db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?, ?, ?, ?, ?)",
+                                       (path, size, mtime_ns, inputs, int(time.time())))
+                        else:
+                            db.execute(f"DELETE FROM {table} WHERE path=?", (path,))
+                    db.execute("COMMIT")
                 except Exception as e:
                     self._disable_db(e)
 
@@ -4612,34 +4648,54 @@ class _ProbeCache:
         db = self._get_db()
         if db is not None:
             try:
-                db.execute("DELETE FROM no_speech WHERE path=?", (path,))
-                db.commit()
+                db.execute("BEGIN")
+                for table in self._REASON_TABLES.values():
+                    db.execute(f"DELETE FROM {table} WHERE path=?", (path,))
+                db.execute("COMMIT")
             except Exception as e:
                 self._disable_db(e)
 
-    def no_speech_recorded(self, path: str, inputs: str) -> bool:
-        """True if path was transcribed with the same inputs before and had no speech, and is still the
-        same file (size and mtime_ns). A record for a changed file or other inputs is deleted."""
+    def no_speech_recorded(self, path: str, inputs: str) -> Optional[str]:
+        """The recorded reason if path was transcribed with the same inputs before and had no speech, and is
+        still the same file (size and mtime_ns); otherwise None. A record for a changed file or other inputs
+        is deleted."""
         identity = _file_identity(path)
         if identity is None:
-            return False
+            return None
         with self._lock:
+            key = (*identity, inputs)
             rec = self._no_speech.get(path)
-            if rec is None:
-                db = self._get_db()
-                if db is not None:
-                    try:
-                        row = db.execute("SELECT size, mtime_ns, inputs FROM no_speech WHERE path=?", (path,)).fetchone()
-                        rec = tuple(row) if row else None
-                    except Exception as e:
-                        self._disable_db(e)
-            if rec is None:
-                return False
-            if rec == (*identity, inputs):
-                self._no_speech[path] = rec
-                return True
-            self._clear_no_speech_locked(path)
-            return False
+            if rec is not None and rec[:3] == key:
+                return rec[3]
+            # Check each table's row on its own: a process running the release before no_voice may have
+            # written a no_speech row next to a valid no_voice row, and only the stale one is deleted.
+            found = [rec] if rec is not None else []
+            db = self._get_db()
+            if db is not None:
+                found = []
+                try:
+                    for reason, table in self._REASON_TABLES.items():
+                        row = db.execute(f"SELECT size, mtime_ns, inputs FROM {table} WHERE path=?", (path,)).fetchone()
+                        if row:
+                            found.append((*row, reason))
+                except Exception as e:
+                    self._disable_db(e)
+            match = next((r for r in found if r[:3] == key), None)
+            stale = [r[3] for r in found if r is not match]
+            if match is None:
+                self._no_speech.pop(path, None)
+            else:
+                self._no_speech[path] = match
+            db = self._get_db() if stale else None
+            if db is not None:
+                try:
+                    db.execute("BEGIN")
+                    for reason in stale:
+                        db.execute(f"DELETE FROM {self._REASON_TABLES[reason]} WHERE path=?", (path,))
+                    db.execute("COMMIT")
+                except Exception as e:
+                    self._disable_db(e)
+            return match[3] if match else None
 
     def _remember(self, path, size, mtime_ns, facts) -> None:
         self._memo[path] = (size, mtime_ns, facts)
@@ -4986,9 +5042,11 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
     inputs = _no_speech_inputs({'transcribe_or_translate': transcription_type or transcribe_or_translate,
                                 'force_language': job_language, 'audio_tracks': get_audio_tracks(file_path)}) \
         if skip_no_speech_files else None
-    if inputs is not None and probe_cache.no_speech_recorded(file_path, inputs):
-        logging.info(f"Skipping {base_name}: no speech was found in it before. "
-                     "Touch the file or set SKIP_NO_SPEECH_FILES=False to retry.")
+    reason = probe_cache.no_speech_recorded(file_path, inputs) if inputs is not None else None
+    if reason:
+        found = ("no voice was heard in it before (music or other sound only)" if reason == NO_SPEECH_NO_VOICE
+                 else "no speech was found in it before")
+        logging.info(f"Skipping {base_name}: {found}. Touch the file or set SKIP_NO_SPEECH_FILES=False to retry.")
         return True
 
     return False
