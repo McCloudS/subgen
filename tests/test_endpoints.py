@@ -45,7 +45,8 @@ class TestStatus:
         q.task_done()
         monkeypatch.setattr(subgen, "task_queue", q)
         assert client.get("/status").json()["queue"] == {
-            "admitted": 1, "joined": 1, "completed": 1, "saves": 0, "save_failures": 0}
+            "admitted": 1, "joined": 1, "completed": 1, "saves": 0, "save_failures": 0,
+            "written": 0, "no_speech": 0, "filtered": 0, "skipped": 0, "failed": 0}
 
 
 # ---------------------------------------------------------------------------

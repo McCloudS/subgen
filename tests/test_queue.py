@@ -412,7 +412,8 @@ class TestCounts:
         counts = q.counts()
         assert counts["saves"] >= 1
         assert {k: v for k, v in counts.items() if k != "saves"} == {
-            "admitted": 1, "joined": 2, "completed": 1, "save_failures": 0}
+            "admitted": 1, "joined": 2, "completed": 1, "save_failures": 0,
+            "written": 0, "no_speech": 0, "filtered": 0, "skipped": 0, "failed": 0}
 
     def test_repeat_file_request_counts_as_joined(self, monkeypatch):
         # The webhook and scan path returns before put() when the file is already active.
