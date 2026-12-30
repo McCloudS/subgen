@@ -494,8 +494,8 @@ def _persist_record(item: dict):
 
 # How a file job ended. Counted in /status; nothing is persisted.
 OUTCOME_WRITTEN = "written"      # subtitle file written
-OUTCOME_NO_SPEECH = "no_speech"  # transcribed, no speech found, nothing written
-OUTCOME_FILTERED = "filtered"    # the backend heard text but the hallucination filters removed all of it
+OUTCOME_NO_SPEECH = "no_speech"  # transcribed, no speech found (no cues, or every cue over silence), nothing written
+OUTCOME_FILTERED = "filtered"    # the backend heard text over sound but the hallucination filters removed all of it
 OUTCOME_SKIPPED = "skipped"      # planned subtitle already existed when the job was dequeued
 OUTCOME_FAILED = "failed"        # an error ended the job
 _FILE_OUTCOMES = (OUTCOME_WRITTEN, OUTCOME_NO_SPEECH, OUTCOME_FILTERED, OUTCOME_SKIPPED, OUTCOME_FAILED)
@@ -925,6 +925,7 @@ class TranscriptionResult:
     model: str = ""       # set when the model isn't WHISPER_MODEL (Cohere Transcribe)
     engine: str = ""      # what produced this result: whispercpp, faster-whisper, cohere or mermeow
     raw_cues: int = 0     # cues the backend produced before filtering; segments empty with raw_cues > 0 means filtered out
+    over_silence: bool = False  # whisper.cpp only: every cue the backend produced sat on silent audio
 
 _SENTENCE_END     = re.compile(r'[.!?][\'")\]]*$')
 _ABBREV           = re.compile(r'^(?:Mr|Mrs|Ms|Dr|Prof|St|Ave|vs|etc|Jr|Sr|Lt|Sgt|Cpl|Pfc|Pvt|Cpt|Col|Gen|Adm|Rev|Hon|Gov|Sen|Rep|Pres|Mt|Ft|Dept|Assoc|Corp|Inc|Ltd|Co|Bros|Blvd|Rd|Ln|Pkwy|Sq|Bldg|Apt|Ste|No|Vol|Fig|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.$', re.IGNORECASE)
@@ -3133,36 +3134,51 @@ def _wav_duration(audio_bytes: bytes) -> float:
         return 0.0
 
 
-def _drop_silent_segments(segments: list, audio_bytes: bytes, display_name: str = "") -> list:
-    """Drop cues whose stretch of audio is effectively silent.
+def _silent_windows(windows: list, audio_bytes: bytes, display_name: str = "") -> Optional[list]:
+    """For each (start, end) in seconds, whether the audio there is effectively silent.
 
-    Whisper reliably invents text over silence ("Thank you.", "you"): a 60-second silent clip
-    came back as two "Thank you." cues. Only 16-bit WAV input is checked (what subgen produces
-    for whisper.cpp); anything else is returned unchanged. Every 16th sample is enough to tell
-    silence from sound and keeps a feature-length film to about a second."""
+    Only 16-bit WAV input is checked (what subgen produces for whisper.cpp); for anything else, or
+    audio that can't be read, returns None. Every 16th sample is enough to tell silence from sound
+    and keeps a feature-length film to about a second."""
     import array
-    if not segments or not audio_bytes or audio_bytes[:4] != b'RIFF':
-        return segments
+    if not audio_bytes or audio_bytes[:4] != b'RIFF':
+        return None
     try:
         with wave.open(io.BytesIO(audio_bytes)) as wf:
             rate, width, channels = wf.getframerate(), wf.getsampwidth(), wf.getnchannels()
             if width != 2:
-                return segments
+                return None
             samples = array.array('h')
             samples.frombytes(wf.readframes(wf.getnframes()))
         if sys.byteorder == 'big':
             samples.byteswap()
     except Exception as e:
         logging.debug(f"Silence check skipped for {display_name}: {e}")
-        return segments
+        return None
     step = 16 * channels
     threshold = (_SILENCE_RMS * 32768.0) ** 2
-    kept = []
-    for seg in segments:
-        lo = int(seg["start"] * rate) * channels
-        hi = max(int(seg["end"] * rate) * channels, lo + 1)
+    silent = []
+    for start, end in windows:
+        lo = int(start * rate) * channels
+        hi = max(int(end * rate) * channels, lo + 1)
         window = samples[lo:hi:step]
-        if len(window) and sum(x * x for x in window) / len(window) < threshold:
+        silent.append(bool(len(window)) and sum(x * x for x in window) / len(window) < threshold)
+    return silent
+
+
+def _drop_silent_segments(segments: list, audio_bytes: bytes, display_name: str = "") -> list:
+    """Drop cues whose stretch of audio is effectively silent.
+
+    Whisper reliably invents text over silence ("Thank you.", "you"): a 60-second silent clip
+    came back as two "Thank you." cues."""
+    if not segments:
+        return segments
+    silent = _silent_windows([(seg["start"], seg["end"]) for seg in segments], audio_bytes, display_name)
+    if silent is None:
+        return segments
+    kept = []
+    for seg, quiet in zip(segments, silent):
+        if quiet:
             logging.debug(f"Dropped cue over silence in {display_name}: {seg['text']!r}")
             continue
         kept.append(seg)
@@ -3662,10 +3678,11 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
         transcription = data.get('transcription', [])
         removed, speech = {}, None
         # A segment counts as heard if it has text or real (non-special) tokens, which the filters can drop.
-        raw_cues = sum(1 for seg in transcription
-                       if seg.get('text', '').strip()
-                       or any(t.get('text', '').strip() and not _WCP_SPECIAL_TOKEN.match(t['text'].strip())
-                              for t in seg.get('tokens') or []))
+        heard = [seg for seg in transcription
+                 if seg.get('text', '').strip()
+                 or any(t.get('text', '').strip() and not _WCP_SPECIAL_TOKEN.match(t['text'].strip())
+                        for t in seg.get('tokens') or [])]
+        raw_cues = len(heard)
         if hallucination_filter:
             transcription, removed["loops"] = _drop_loop_segments(transcription)
             if speech_check:
@@ -3705,8 +3722,17 @@ def _transcribe_whispercpp(audio_bytes: bytes, task: str, language: str, display
         quality = _quality_report(segments, _wav_duration(audio_bytes), removed, display_name)
         for seg in segments:
             seg.pop("p", None)  # internal; outputs carry only start/end/text
+        # When every cue was removed, check the audio under each cue Whisper returned, whichever filter
+        # removed it (the speech check usually takes "Thank you." over silence before the silence check
+        # sees it). If all of it is silent, the file has no speech; text invented over sound stays filtered.
+        over_silence = False
+        if heard and not segments:
+            windows = [(seg.get('offsets', {}).get('from', 0) / 1000.0, seg.get('offsets', {}).get('to', 0) / 1000.0)
+                       for seg in heard]
+            silent = _silent_windows(windows, audio_bytes, display_name)
+            over_silence = bool(silent) and all(silent)
         return TranscriptionResult(segments=segments, language=detected_language, quality=quality, raw_cues=raw_cues,
-                                   engine="whispercpp")
+                                   over_silence=over_silence, engine="whispercpp")
 
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -4001,8 +4027,9 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
 
     Returns:
         OUTCOME_WRITTEN once the subtitle file exists (a failing completion webhook does not
-        change that), OUTCOME_NO_SPEECH if the backend returned no cues at all,
-        OUTCOME_FILTERED if it returned cues and the filters removed every one, or
+        change that), OUTCOME_NO_SPEECH if the backend returned no cues at all or every cue
+        sat on silent audio, OUTCOME_FILTERED if the filters removed every cue and some were
+        over sound, or
         OUTCOME_FAILED if an error ended the job.
     """
 
@@ -4070,11 +4097,16 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
             job['engine'] = result.engine  # for the worker, which records a no-speech result by engine
 
         if not result.segments:
-            # Only a backend that returned nothing at all found no speech. If it heard text and the
-            # filters removed every cue, that is a different result and must not be remembered as silence.
-            if result.raw_cues:
+            # No speech: the backend returned nothing, or every cue it returned sat on silent audio
+            # (Whisper's "Thank you." over silence). Text the filters removed over sound, such as loops
+            # or invented credits over music, is a different result and must not be remembered as silence.
+            if result.raw_cues and not result.over_silence:
                 logging.info(f"All {result.raw_cues} cues in {display_name} were removed by the subtitle filters; no subtitle written.")
                 outcome = OUTCOME_FILTERED
+            elif result.raw_cues:
+                logging.info(f"No speech found in {display_name}: all {result.raw_cues} cues Whisper returned were over silence; "
+                             "no subtitle written.")
+                outcome = OUTCOME_NO_SPEECH
             else:
                 logging.info(f"No speech found in {display_name}; no subtitle written.")
                 outcome = OUTCOME_NO_SPEECH

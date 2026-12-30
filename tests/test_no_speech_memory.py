@@ -4,7 +4,6 @@ Real silent media made with ffmpeg, a real sqlite cache file, the real queue and
 Only the Whisper call is stubbed. The restart is a fresh Python process that imports subgen.
 """
 import importlib
-import io
 import json
 import os
 import shutil
@@ -13,10 +12,8 @@ import subprocess
 import sys
 import threading
 import time
-import wave
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -55,8 +52,12 @@ SPEECH = [{"start": 0.0, "end": 1.0, "text": "Hi."}]
 MODEL = "tiny"
 
 # The "restart": a new process with its own queue, reading the same cache file.
+# requirements-test.txt leaves out numpy (conftest stubs it). The child only queues, so a stub is enough there too.
 _CHILD = """
-import logging, sys
+import importlib.util, logging, sys
+from unittest.mock import MagicMock
+if importlib.util.find_spec("numpy") is None:
+    sys.modules["numpy"] = MagicMock()
 import subgen
 logging.getLogger().setLevel(logging.INFO)
 queued = subgen.gen_subtitles_queue(sys.argv[1], "transcribe")
@@ -224,6 +225,56 @@ def test_filtered_results_are_not_recorded(pipeline, monkeypatch, tmp_path):
     assert pipeline.counts()["filtered"] == 1
     assert _rows(pipeline.db) == []
     assert _queue(pipeline, video), "a filtered file is tried again"
+
+
+_REAL_TRANSCRIBE = subgen._transcribe_whispercpp
+_THANK_YOU = {"result": {"language": "en"}, "transcription": [
+    {"offsets": {"from": 20000, "to": 22000}, "text": " Thank you.",
+     "tokens": [{"text": " Thank", "offsets": {"from": 20000, "to": 21000}, "p": 0.9},
+                {"text": " you.", "offsets": {"from": 21000, "to": 22000}, "p": 0.9}]}]}
+
+
+def _whisper_cli_says_thank_you(monkeypatch, tmp_path, source):
+    """The real whisper.cpp path and filters on real audio; only the whisper-cli run is stubbed."""
+    wav = tmp_path / "audio.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", source, "-t", "60",
+                    "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav)], check=True)
+    monkeypatch.setattr(subgen, "_media_file_to_wav", lambda path: wav.read_bytes())
+    monkeypatch.setattr(subgen, "_transcribe_whispercpp", _REAL_TRANSCRIBE)
+    monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: str(tmp_path / "ggml-tiny.bin"))
+    monkeypatch.setattr(subgen, "whisper_cpp_server", False)
+    monkeypatch.setattr(subgen, "cohere_model", "")
+    monkeypatch.setattr(subgen, "hallucination_filter", True)
+
+    def run(cmd, timeout):
+        with open(cmd[cmd.index("-of") + 1] + ".json", "w", encoding="utf-8") as f:
+            json.dump(_THANK_YOU, f)
+    monkeypatch.setattr(subgen, "_run_whispercpp", run)
+
+
+
+@pytest.mark.parametrize("speech_check", [True, False])
+def test_invented_line_over_silence_is_remembered_as_no_speech(pipeline, monkeypatch, tmp_path, speech_check):
+    # With the speech check on (the default) it drops "Thank you." before the silence check sees it.
+    monkeypatch.setattr(subgen, "speech_check", speech_check)
+    monkeypatch.setattr(subgen, "_vad_speech_segments", lambda path: [])  # Silero hears nothing
+    _whisper_cli_says_thank_you(monkeypatch, tmp_path, "anullsrc=r=16000:cl=mono")
+    video = _silent_video(tmp_path / "silent.mkv")
+    _run(pipeline, video)
+    assert pipeline.counts()["no_speech"] == 1
+    assert len(_rows(pipeline.db)) == 1
+    assert not _queue(pipeline, video), "a silent file is not queued again"
+
+
+def test_invented_line_over_sound_stays_filtered(pipeline, monkeypatch, tmp_path):
+    monkeypatch.setattr(subgen, "speech_check", True)
+    monkeypatch.setattr(subgen, "_vad_speech_segments", lambda path: [])  # music: Silero hears no speech
+    _whisper_cli_says_thank_you(monkeypatch, tmp_path, "sine=frequency=440:sample_rate=16000")
+    video = _silent_video(tmp_path / "music.mkv")
+    _run(pipeline, video)
+    assert pipeline.counts()["filtered"] == 1
+    assert _rows(pipeline.db) == []
+    assert _queue(pipeline, video), "a file with sound under the removed line is tried again"
 
 
 @pytest.mark.parametrize("change", ["cohere_model", "forced_language", "mode"])
